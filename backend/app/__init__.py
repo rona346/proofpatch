@@ -1,0 +1,1 @@
+"""ProofPatch backend application."""
