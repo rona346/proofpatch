@@ -7,14 +7,37 @@ from typing import Annotated
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 
-from app.artifacts.intake import PrivateArtifactStore, StoredArtifact, validate_intake
+from app.ai.openrouter import OpenRouterError
+from app.ai.service import AnalysisValidationError, create_analysis_service
+from app.artifacts.intake import (
+    IntakeValidationError,
+    PrivateArtifactStore,
+    StoredArtifact,
+    validate_intake,
+)
 from app.evidence.extractor import EvidenceRecord, SourceArtifact, extract_evidence
 from app.investigations.repository import (
+    Hypothesis,
     InvestigationDetail,
     InvestigationRepository,
     InvestigationSummary,
+    PatchProposal,
+    RegressionTestProposal,
+    VerificationRun,
+)
+from app.proposals.service import ProposalValidationError, create_patch_proposal_service
+from app.proposals.test_service import (
+    RegressionTestValidationError,
+    create_test_proposal_service,
 )
 from app.settings import get_settings
+from app.verification.runner import (
+    RunnerUnavailable,
+    SecureVerificationRunner,
+    UnsafeRunnerInput,
+    VerificationRequest,
+    unavailable_result,
+)
 
 router = APIRouter(prefix="/api/investigations", tags=["investigations"])
 
@@ -72,9 +95,91 @@ class InvestigationSummaryResponse(BaseModel):
         return cls(**summary.__dict__)
 
 
+class HypothesisResponse(BaseModel):
+    """AI-generated possibility; never a verified fact or fix."""
+
+    id: int
+    claim: str
+    rationale: str
+    evidence_ids: list[str]
+    confidence: str
+    status: str = "unverified"
+
+    @classmethod
+    def from_hypothesis(cls, hypothesis: Hypothesis) -> HypothesisResponse:
+        return cls(**hypothesis.__dict__)
+
+
+class PatchProposalRequest(BaseModel):
+    """The artifact selection must be an opaque artifact ID from this investigation."""
+
+    artifact_id: str = Field(min_length=1, max_length=80)
+
+
+class VerifyProposalRequest(BaseModel):
+    test_proposal_id: int = Field(ge=1)
+
+
+class PatchProposalResponse(BaseModel):
+    """AI-generated proposal metadata only; no patch application or verification occurs here."""
+
+    id: int
+    hypothesis_id: int
+    artifact_id: str
+    evidence_ids: list[str]
+    start_line: int
+    end_line: int
+    rationale: str
+    unified_diff: str
+    status: str = "unverified"
+    created_at: str
+
+    @classmethod
+    def from_proposal(cls, proposal: PatchProposal) -> PatchProposalResponse:
+        return cls(**proposal.__dict__)
+
+
+class RegressionTestProposalResponse(BaseModel):
+    id: int
+    patch_proposal_id: int
+    hypothesis_id: int
+    evidence_ids: list[str]
+    purpose: str
+    expected_behavior: str
+    framework: str
+    test_code: str
+    status: str = "unverified"
+    created_at: str
+
+    @classmethod
+    def from_proposal(cls, proposal: RegressionTestProposal) -> RegressionTestProposalResponse:
+        return cls(**proposal.__dict__)
+
+
+class VerificationRunResponse(BaseModel):
+    id: int
+    patch_proposal_id: int
+    test_proposal_id: int
+    status: str
+    outcome: str
+    exit_code: int | None
+    output_summary: str
+    runner_version: str
+    started_at: str
+    finished_at: str
+
+    @classmethod
+    def from_run(cls, run: VerificationRun) -> VerificationRunResponse:
+        return cls(**run.__dict__)
+
+
 class InvestigationDetailResponse(InvestigationSummaryResponse):
     files: list[ArtifactResponse]
     evidence: list[EvidenceResponse]
+    hypotheses: list[HypothesisResponse]
+    proposals: list[PatchProposalResponse]
+    test_proposals: list[RegressionTestProposalResponse]
+    verification_runs: list[VerificationRunResponse]
 
     @classmethod
     def from_detail(cls, detail: InvestigationDetail) -> InvestigationDetailResponse:
@@ -82,6 +187,14 @@ class InvestigationDetailResponse(InvestigationSummaryResponse):
             **detail.summary.__dict__,
             files=[ArtifactResponse.from_stored(artifact) for artifact in detail.artifacts],
             evidence=[EvidenceResponse.from_record(record) for record in detail.evidence],
+            hypotheses=[HypothesisResponse.from_hypothesis(item) for item in detail.hypotheses],
+            proposals=[PatchProposalResponse.from_proposal(item) for item in detail.proposals],
+            test_proposals=[
+                RegressionTestProposalResponse.from_proposal(item) for item in detail.test_proposals
+            ],
+            verification_runs=[
+                VerificationRunResponse.from_run(item) for item in detail.verification_runs
+            ],
         )
 
 
@@ -129,3 +242,192 @@ def get_investigation(investigation_id: str) -> InvestigationDetailResponse:
             status_code=status.HTTP_404_NOT_FOUND, detail="Investigation not found."
         )
     return InvestigationDetailResponse.from_detail(detail)
+
+
+@router.post("/{investigation_id}/analyze", response_model=list[HypothesisResponse])
+def analyze_investigation(investigation_id: str) -> list[HypothesisResponse]:
+    """Generate and persist unverified hypotheses from persisted observed evidence only."""
+
+    settings = get_settings()
+    repository = InvestigationRepository(settings.database_path)
+    detail = repository.get(investigation_id)
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Investigation not found."
+        )
+    try:
+        generated = create_analysis_service(settings).analyze(detail.evidence)
+        hypotheses = repository.replace_hypotheses(
+            investigation_id,
+            [
+                (item.claim, item.rationale, item.evidence_ids, item.confidence)
+                for item in generated
+            ],
+        )
+    except (AnalysisValidationError, OpenRouterError) as error:
+        raise HTTPException(status_code=error.status_code, detail=error.message) from error
+    return [HypothesisResponse.from_hypothesis(item) for item in hypotheses]
+
+
+@router.post(
+    "/{investigation_id}/hypotheses/{hypothesis_id}/proposals",
+    response_model=PatchProposalResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_patch_proposal(
+    investigation_id: str, hypothesis_id: int, request: PatchProposalRequest
+) -> PatchProposalResponse:
+    """Generate, validate, and persist an unverified diff without changing source artifacts."""
+
+    settings = get_settings()
+    repository = InvestigationRepository(settings.database_path)
+    detail = repository.get(investigation_id)
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Investigation not found."
+        )
+    hypothesis = next((item for item in detail.hypotheses if item.id == hypothesis_id), None)
+    if hypothesis is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Hypothesis not found.")
+    artifact = next((item for item in detail.artifacts if item.id == request.artifact_id), None)
+    if artifact is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Artifact not found."
+        )
+    cited_evidence = [item for item in detail.evidence if item.id in hypothesis.evidence_ids]
+    relevant_evidence = [item for item in cited_evidence if item.source_artifact_id == artifact.id]
+    if not relevant_evidence:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="The selected artifact is not supported by this hypothesis's observed evidence.",
+        )
+    try:
+        source_text = PrivateArtifactStore(settings.artifacts_path).read_text(
+            investigation_id, artifact
+        )
+        proposal = create_patch_proposal_service(settings).propose(
+            hypothesis, artifact, relevant_evidence, source_text
+        )
+        stored = repository.add_proposal(
+            investigation_id,
+            hypothesis_id,
+            proposal.artifact_id,
+            proposal.evidence_ids,
+            proposal.start_line,
+            proposal.end_line,
+            proposal.rationale,
+            proposal.unified_diff,
+        )
+    except (ProposalValidationError, OpenRouterError, IntakeValidationError) as error:
+        raise HTTPException(status_code=error.status_code, detail=error.message) from error
+    return PatchProposalResponse.from_proposal(stored)
+
+
+@router.post(
+    "/{investigation_id}/proposals/{proposal_id}/test",
+    response_model=RegressionTestProposalResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_regression_test_proposal(
+    investigation_id: str, proposal_id: int
+) -> RegressionTestProposalResponse:
+    """Generate and persist a review-only test proposal; it is never executed here."""
+
+    settings = get_settings()
+    repository = InvestigationRepository(settings.database_path)
+    detail = repository.get(investigation_id)
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Investigation not found."
+        )
+    patch = next((item for item in detail.proposals if item.id == proposal_id), None)
+    if patch is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Patch proposal not found."
+        )
+    hypothesis = next((item for item in detail.hypotheses if item.id == patch.hypothesis_id), None)
+    if hypothesis is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Hypothesis unavailable."
+        )
+    evidence = [item for item in detail.evidence if item.id in patch.evidence_ids]
+    try:
+        generated = create_test_proposal_service(settings).propose(hypothesis, patch, evidence)
+        stored = repository.add_test_proposal(
+            investigation_id,
+            patch.id,
+            hypothesis.id,
+            generated.evidence_ids,
+            generated.purpose,
+            generated.expected_behavior,
+            generated.framework,
+            generated.test_code,
+        )
+    except (RegressionTestValidationError, OpenRouterError) as error:
+        raise HTTPException(status_code=error.status_code, detail=error.message) from error
+    return RegressionTestProposalResponse.from_proposal(stored)
+
+
+@router.post(
+    "/{investigation_id}/proposals/{proposal_id}/verify",
+    response_model=VerificationRunResponse,
+)
+def verify_proposal(
+    investigation_id: str, proposal_id: int, request: VerifyProposalRequest
+) -> VerificationRunResponse:
+    """Attempt verification through isolation only; never fall back to host execution."""
+
+    settings = get_settings()
+    repository = InvestigationRepository(settings.database_path)
+    detail = repository.get(investigation_id)
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Investigation not found."
+        )
+    patch = next((item for item in detail.proposals if item.id == proposal_id), None)
+    if patch is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Patch proposal not found."
+        )
+    test = next(
+        (
+            item
+            for item in detail.test_proposals
+            if item.id == request.test_proposal_id and item.patch_proposal_id == proposal_id
+        ),
+        None,
+    )
+    if test is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A generated regression test proposal is required before verification.",
+        )
+    request = VerificationRequest(
+        investigation_id=investigation_id,
+        patch_proposal_id=patch.id,
+        test_proposal_id=test.id,
+        artifact_names=tuple(item.name for item in detail.artifacts),
+        unified_diff=patch.unified_diff,
+        test_code=test.test_code,
+    )
+    try:
+        result = SecureVerificationRunner().run(request)
+    except RunnerUnavailable as error:
+        result = unavailable_result(str(error))
+    except UnsafeRunnerInput as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)
+        ) from error
+    stored = repository.add_verification_run(
+        investigation_id,
+        patch.id,
+        test.id,
+        result.status,
+        result.outcome,
+        result.exit_code,
+        result.output_summary,
+        result.runner_version,
+        result.started_at,
+        result.finished_at,
+    )
+    return VerificationRunResponse.from_run(stored)

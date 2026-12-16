@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -9,6 +10,58 @@ from pathlib import Path
 
 from app.artifacts.intake import StoredArtifact
 from app.evidence.extractor import EvidenceRecord
+
+
+@dataclass(frozen=True)
+class Hypothesis:
+    id: int
+    claim: str
+    rationale: str
+    evidence_ids: list[str]
+    confidence: str
+    status: str = "unverified"
+
+
+@dataclass(frozen=True)
+class PatchProposal:
+    id: int
+    hypothesis_id: int
+    artifact_id: str
+    evidence_ids: list[str]
+    start_line: int
+    end_line: int
+    rationale: str
+    unified_diff: str
+    status: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class RegressionTestProposal:
+    id: int
+    patch_proposal_id: int
+    hypothesis_id: int
+    evidence_ids: list[str]
+    purpose: str
+    expected_behavior: str
+    framework: str
+    test_code: str
+    status: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class VerificationRun:
+    id: int
+    patch_proposal_id: int
+    test_proposal_id: int
+    status: str
+    outcome: str
+    exit_code: int | None
+    output_summary: str
+    runner_version: str
+    started_at: str
+    finished_at: str
 
 
 @dataclass(frozen=True)
@@ -24,6 +77,10 @@ class InvestigationDetail:
     summary: InvestigationSummary
     artifacts: list[StoredArtifact]
     evidence: list[EvidenceRecord]
+    hypotheses: list[Hypothesis]
+    proposals: list[PatchProposal]
+    test_proposals: list[RegressionTestProposal]
+    verification_runs: list[VerificationRun]
 
 
 class InvestigationRepository:
@@ -130,6 +187,37 @@ class InvestigationRepository:
                 """,
                 (investigation_id,),
             ).fetchall()
+            hypothesis_rows = connection.execute(
+                """
+                SELECT id, claim, rationale, evidence_ids_json, confidence, status
+                FROM hypotheses WHERE investigation_id = ? ORDER BY id ASC
+                """,
+                (investigation_id,),
+            ).fetchall()
+            proposal_rows = connection.execute(
+                """
+                SELECT id, hypothesis_id, artifact_id, evidence_ids_json, start_line, end_line,
+                       rationale, unified_diff, status, created_at
+                FROM patch_proposals WHERE investigation_id = ? ORDER BY id ASC
+                """,
+                (investigation_id,),
+            ).fetchall()
+            test_rows = connection.execute(
+                """
+                SELECT id, patch_proposal_id, hypothesis_id, evidence_ids_json, purpose,
+                       expected_behavior, framework, test_code, status, created_at
+                FROM regression_test_proposals WHERE investigation_id = ? ORDER BY id ASC
+                """,
+                (investigation_id,),
+            ).fetchall()
+            run_rows = connection.execute(
+                """
+                SELECT id, patch_proposal_id, test_proposal_id, status, outcome, exit_code,
+                       output_summary, runner_version, started_at, finished_at
+                FROM verification_runs WHERE investigation_id = ? ORDER BY id ASC
+                """,
+                (investigation_id,),
+            ).fetchall()
         return InvestigationDetail(
             summary=InvestigationSummary(**dict(row)),
             artifacts=[
@@ -144,4 +232,237 @@ class InvestigationRepository:
                 for artifact in artifact_rows
             ],
             evidence=[EvidenceRecord(**dict(item)) for item in evidence_rows],
+            hypotheses=[
+                Hypothesis(
+                    id=item["id"],
+                    claim=item["claim"],
+                    rationale=item["rationale"],
+                    evidence_ids=json.loads(item["evidence_ids_json"]),
+                    confidence=item["confidence"],
+                    status=item["status"],
+                )
+                for item in hypothesis_rows
+            ],
+            proposals=[
+                PatchProposal(
+                    id=item["id"],
+                    hypothesis_id=item["hypothesis_id"],
+                    artifact_id=item["artifact_id"],
+                    evidence_ids=json.loads(item["evidence_ids_json"]),
+                    start_line=item["start_line"],
+                    end_line=item["end_line"],
+                    rationale=item["rationale"],
+                    unified_diff=item["unified_diff"],
+                    status=item["status"],
+                    created_at=item["created_at"],
+                )
+                for item in proposal_rows
+            ],
+            test_proposals=[
+                RegressionTestProposal(
+                    id=item["id"],
+                    patch_proposal_id=item["patch_proposal_id"],
+                    hypothesis_id=item["hypothesis_id"],
+                    evidence_ids=json.loads(item["evidence_ids_json"]),
+                    purpose=item["purpose"],
+                    expected_behavior=item["expected_behavior"],
+                    framework=item["framework"],
+                    test_code=item["test_code"],
+                    status=item["status"],
+                    created_at=item["created_at"],
+                )
+                for item in test_rows
+            ],
+            verification_runs=[VerificationRun(**dict(item)) for item in run_rows],
         )
+
+    def replace_hypotheses(
+        self, investigation_id: str, hypotheses: list[tuple[str, str, list[str], str]]
+    ) -> list[Hypothesis]:
+        """Atomically replace only unverified provider hypotheses for one investigation."""
+
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            if (
+                connection.execute(
+                    "SELECT 1 FROM investigations WHERE id = ?", (investigation_id,)
+                ).fetchone()
+                is None
+            ):
+                raise KeyError(investigation_id)
+            connection.execute(
+                "DELETE FROM hypotheses WHERE investigation_id = ?", (investigation_id,)
+            )
+            connection.executemany(
+                """
+                INSERT INTO hypotheses (
+                    investigation_id, claim, rationale, evidence_ids_json, confidence, status
+                )
+                VALUES (?, ?, ?, ?, ?, 'unverified')
+                """,
+                [
+                    (investigation_id, claim, rationale, json.dumps(evidence_ids), confidence)
+                    for claim, rationale, evidence_ids, confidence in hypotheses
+                ],
+            )
+        detail = self.get(investigation_id)
+        if detail is None:
+            raise KeyError(investigation_id)
+        return detail.hypotheses
+
+    def add_proposal(
+        self,
+        investigation_id: str,
+        hypothesis_id: int,
+        artifact_id: str,
+        evidence_ids: list[str],
+        start_line: int,
+        end_line: int,
+        rationale: str,
+        unified_diff: str,
+    ) -> PatchProposal:
+        """Persist an already validated, unverified proposal without touching its artifact."""
+
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            cursor = connection.execute(
+                """
+                INSERT INTO patch_proposals (
+                    investigation_id, hypothesis_id, artifact_id, evidence_ids_json,
+                    start_line, end_line, rationale, unified_diff, status, created_at
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?
+                WHERE EXISTS (
+                    SELECT 1 FROM hypotheses WHERE id = ? AND investigation_id = ?
+                ) AND EXISTS (
+                    SELECT 1 FROM artifacts WHERE id = ? AND investigation_id = ?
+                )
+                """,
+                (
+                    investigation_id,
+                    hypothesis_id,
+                    artifact_id,
+                    json.dumps(evidence_ids),
+                    start_line,
+                    end_line,
+                    rationale,
+                    unified_diff,
+                    created_at,
+                    hypothesis_id,
+                    investigation_id,
+                    artifact_id,
+                    investigation_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(investigation_id)
+            proposal_id = cursor.lastrowid
+        detail = self.get(investigation_id)
+        if detail is None or proposal_id is None:
+            raise KeyError(investigation_id)
+        return next(item for item in detail.proposals if item.id == proposal_id)
+
+    def add_test_proposal(
+        self,
+        investigation_id: str,
+        patch_proposal_id: int,
+        hypothesis_id: int,
+        evidence_ids: list[str],
+        purpose: str,
+        expected_behavior: str,
+        framework: str,
+        test_code: str,
+    ) -> RegressionTestProposal:
+        """Persist a review-only test proposal linked to one existing patch proposal."""
+
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            cursor = connection.execute(
+                """
+                INSERT INTO regression_test_proposals (
+                    investigation_id, patch_proposal_id, hypothesis_id, evidence_ids_json,
+                    purpose, expected_behavior, framework, test_code, status, created_at
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?
+                WHERE EXISTS (
+                    SELECT 1 FROM patch_proposals
+                    WHERE id = ? AND investigation_id = ? AND hypothesis_id = ?
+                )
+                """,
+                (
+                    investigation_id,
+                    patch_proposal_id,
+                    hypothesis_id,
+                    json.dumps(evidence_ids),
+                    purpose,
+                    expected_behavior,
+                    framework,
+                    test_code,
+                    created_at,
+                    patch_proposal_id,
+                    investigation_id,
+                    hypothesis_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(investigation_id)
+            test_id = cursor.lastrowid
+        detail = self.get(investigation_id)
+        if detail is None or test_id is None:
+            raise KeyError(investigation_id)
+        return next(item for item in detail.test_proposals if item.id == test_id)
+
+    def add_verification_run(
+        self,
+        investigation_id: str,
+        patch_proposal_id: int,
+        test_proposal_id: int,
+        status: str,
+        outcome: str,
+        exit_code: int | None,
+        output_summary: str,
+        runner_version: str,
+        started_at: str,
+        finished_at: str,
+    ) -> VerificationRun:
+        """Persist only bounded, secret-free runner metadata."""
+
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            cursor = connection.execute(
+                """
+                INSERT INTO verification_runs (
+                    investigation_id, patch_proposal_id, test_proposal_id, status, outcome,
+                    exit_code, output_summary, runner_version, started_at, finished_at
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE EXISTS (
+                    SELECT 1 FROM regression_test_proposals
+                    WHERE id = ? AND investigation_id = ? AND patch_proposal_id = ?
+                )
+                """,
+                (
+                    investigation_id,
+                    patch_proposal_id,
+                    test_proposal_id,
+                    status,
+                    outcome,
+                    exit_code,
+                    output_summary[:1_000],
+                    runner_version[:120],
+                    started_at,
+                    finished_at,
+                    test_proposal_id,
+                    investigation_id,
+                    patch_proposal_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(investigation_id)
+            run_id = cursor.lastrowid
+        detail = self.get(investigation_id)
+        if detail is None or run_id is None:
+            raise KeyError(investigation_id)
+        return next(item for item in detail.verification_runs if item.id == run_id)

@@ -2,7 +2,7 @@
 
 **Find the Cause. Prove the Fix.**
 
-ProofPatch is an evidence-first debugging assistant. This repository currently contains the Day 1–4 foundation: a React intake/history UI and a FastAPI backend with SQLite persistence, health checking, bounded private text-artifact intake, and deterministic evidence extraction. It does not call AI services, generate patches, or execute code.
+ProofPatch is an evidence-first debugging assistant. This repository currently contains the Day 1–5 foundation: a React intake/history UI and a FastAPI backend with SQLite persistence, deterministic evidence extraction, and a backend-only structured OpenRouter analysis endpoint. It does not generate patches or execute code.
 
 ## Prerequisites
 
@@ -76,6 +76,7 @@ backend/    FastAPI application, SQLite initialization, health endpoint
 - The endpoint returns bounded, escaped-at-render-time previews. It never executes, imports, installs, or logs submitted source contents.
 - On intake it deterministically extracts explicit exception lines, stack frames, timestamps, severity markers, repeated exception patterns, and bounded source snippets for referenced uploaded files. These are labelled as observed evidence, not root-cause claims or verified fixes.
 - SQLite stores investigation metadata, file metadata, and already-bounded observed evidence. Raw uploaded source remains only in private artifact storage and is not duplicated in the database.
+- `POST /api/investigations/{id}/analyze` is backend-only, requires `PROOFPATCH_OPENROUTER_API_KEY`, sends bounded observed evidence only, and persists strictly validated **unverified** hypotheses with cited evidence IDs.
 
 ## Safety boundary
 

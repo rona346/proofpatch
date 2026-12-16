@@ -174,6 +174,26 @@ class PrivateArtifactStore:
 
         return intake_id, stored_artifacts
 
+    def read_text(self, investigation_id: str, artifact: StoredArtifact) -> str:
+        """Read a known private artifact by generated identifiers only, never a client path."""
+
+        extension = Path(artifact.name).suffix.lower()
+        if extension not in ALLOWED_EXTENSIONS:
+            raise IntakeValidationError("The requested artifact is not available.", 422)
+        candidate = (self.root / investigation_id / f"{artifact.id}{extension}").resolve()
+        if self.root not in candidate.parents:
+            raise IntakeValidationError("The requested artifact is not available.", 422)
+        try:
+            content = candidate.read_bytes()
+        except OSError as error:
+            raise IntakeValidationError("The requested artifact is not available.", 422) from error
+        if len(content) > MAX_FILE_BYTES or b"\x00" in content:
+            raise IntakeValidationError("The requested artifact is not available.", 422)
+        try:
+            return content.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise IntakeValidationError("The requested artifact is not available.", 422) from error
+
 
 async def validate_intake(
     error_log: str, uploads: list[UploadFile]

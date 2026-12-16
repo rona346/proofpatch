@@ -1,0 +1,225 @@
+"""Generate and validate single-file, evidence-linked proposed changes without applying them."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+
+from pydantic import ValidationError
+
+from app.ai.openrouter import OpenRouterClient
+from app.ai.schemas import ModelPatchProposal
+from app.ai.service import AnalysisValidationError
+from app.artifacts.intake import StoredArtifact
+from app.evidence.extractor import EvidenceRecord, redact_for_display
+from app.investigations.repository import Hypothesis
+from app.settings import Settings
+
+MAX_PROMPT_CONTENT = 900
+MAX_PROMPT_CHARACTERS = 12_000
+MAX_HUNKS = 12
+MAX_CHANGED_LINES = 200
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
+
+
+class ProposalValidationError(AnalysisValidationError):
+    """A safe failure caused by unavailable or invalid patch-proposal data."""
+
+
+@dataclass(frozen=True)
+class ValidatedProposal:
+    artifact_id: str
+    evidence_ids: list[str]
+    start_line: int
+    end_line: int
+    rationale: str
+    unified_diff: str
+
+
+def build_patch_prompt(
+    hypothesis: Hypothesis, artifact: StoredArtifact, evidence: list[EvidenceRecord]
+) -> str:
+    """Bound model context to one source artifact and its cited observed evidence."""
+
+    records = [
+        {
+            "id": item.id,
+            "file": item.file_reference,
+            "start_line": item.start_line,
+            "end_line": item.end_line,
+            "content": item.content[:MAX_PROMPT_CONTENT],
+        }
+        for item in evidence
+    ]
+    hypothesis_payload = json.dumps(
+        {
+            "claim": hypothesis.claim,
+            "rationale": hypothesis.rationale,
+            "evidence_ids": hypothesis.evidence_ids,
+        },
+        ensure_ascii=False,
+    )
+    artifact_payload = json.dumps({"id": artifact.id, "name": artifact.name}, ensure_ascii=False)
+    prompt = (
+        "Produce one minimal, unverified, single-file patch proposal. Return JSON with exactly "
+        "artifact_id, file_reference, start_line, end_line, evidence_ids, rationale, unified_diff. "
+        "Use only the supplied artifact and evidence IDs. unified_diff must have --- a/<filename>, "
+        "+++ b/<filename>, and a single-file unified diff. Do not claim verification.\n\n"
+        f"Hypothesis: {hypothesis_payload}\n"
+        f"Target artifact: {artifact_payload}\n"
+        f"Observed evidence: {json.dumps(records, ensure_ascii=False)}"
+    )
+    return prompt[:MAX_PROMPT_CHARACTERS]
+
+
+def _validate_diff(
+    diff: str, filename: str, source_text: str, start_line: int, end_line: int
+) -> None:
+    if "\x00" in diff or len(diff) > 12_000 or redact_for_display(diff) != diff:
+        raise ProposalValidationError(
+            "invalid_patch", 502, "The provider returned an unsafe patch proposal."
+        )
+    lines = diff.splitlines()
+    if len(lines) < 4 or lines[0] != f"--- a/{filename}" or lines[1] != f"+++ b/{filename}":
+        raise ProposalValidationError(
+            "invalid_patch", 502, "The provider returned an invalid patch proposal."
+        )
+    source_lines = source_text.splitlines()
+    if start_line > end_line or end_line > len(source_lines):
+        raise ProposalValidationError(
+            "invalid_patch", 502, "The provider returned an invalid patch line range."
+        )
+    index = 2
+    hunks = 0
+    changed = 0
+    while index < len(lines):
+        match = _HUNK.match(lines[index])
+        if not match or hunks >= MAX_HUNKS:
+            raise ProposalValidationError(
+                "invalid_patch", 502, "The provider returned an invalid patch proposal."
+            )
+        old_start, old_count = int(match.group(1)), int(match.group(2) or "1")
+        new_start = int(match.group(3))
+        new_count = int(match.group(4) or "1")
+        if old_start < 1 or new_start < 1 or old_count < 0 or new_count < 0:
+            raise ProposalValidationError(
+                "invalid_patch", 502, "The provider returned an invalid patch proposal."
+            )
+        old_end = old_start + old_count - 1
+        if (old_count and old_end > len(source_lines)) or (
+            not old_count and old_start > len(source_lines) + 1
+        ):
+            raise ProposalValidationError(
+                "invalid_patch", 502, "The provider returned an invalid patch proposal."
+            )
+        if old_count and (old_start < start_line or old_end > end_line):
+            raise ProposalValidationError(
+                "invalid_patch", 502, "The patch is unrelated to the selected line range."
+            )
+        if not old_count and not (start_line <= old_start <= end_line + 1):
+            raise ProposalValidationError(
+                "invalid_patch", 502, "The patch is unrelated to the selected line range."
+            )
+        old_lines: list[str] = []
+        hunk_new_count = 0
+        index += 1
+        while index < len(lines) and not lines[index].startswith("@@ "):
+            line = lines[index]
+            if not line or line[0] not in {" ", "+", "-"}:
+                raise ProposalValidationError(
+                    "invalid_patch", 502, "The provider returned an invalid patch proposal."
+                )
+            if line[0] in {" ", "-"}:
+                old_lines.append(line[1:])
+            if line[0] in {" ", "+"}:
+                hunk_new_count += 1
+            if line[0] in {"+", "-"}:
+                changed += 1
+            index += 1
+        if (
+            len(old_lines) != old_count
+            or hunk_new_count != new_count
+            or changed > MAX_CHANGED_LINES
+        ):
+            raise ProposalValidationError(
+                "invalid_patch", 502, "The provider returned an invalid patch proposal."
+            )
+        if source_lines[old_start - 1 : old_start - 1 + old_count] != old_lines:
+            raise ProposalValidationError(
+                "invalid_patch", 502, "The patch does not match the uploaded source artifact."
+            )
+        hunks += 1
+    if hunks == 0 or changed == 0:
+        raise ProposalValidationError(
+            "invalid_patch", 502, "The provider returned an empty patch proposal."
+        )
+
+
+class PatchProposalService:
+    """Ask for and strictly validate a proposal; it never applies or executes a diff."""
+
+    def __init__(self, client: OpenRouterClient) -> None:
+        self.client = client
+
+    def propose(
+        self,
+        hypothesis: Hypothesis,
+        artifact: StoredArtifact,
+        evidence: list[EvidenceRecord],
+        source_text: str,
+    ) -> ValidatedProposal:
+        if not evidence:
+            raise ProposalValidationError(
+                "insufficient_evidence", 422, "No relevant observed evidence is available."
+            )
+        try:
+            proposal = ModelPatchProposal.model_validate(
+                self.client.complete_json(build_patch_prompt(hypothesis, artifact, evidence))
+            )
+        except ValidationError as error:
+            raise ProposalValidationError(
+                "invalid_model_response",
+                502,
+                "The provider returned an invalid structured proposal.",
+            ) from error
+        evidence_ids = {item.id for item in evidence}
+        if proposal.artifact_id != artifact.id or proposal.file_reference != artifact.name:
+            raise ProposalValidationError(
+                "invalid_artifact_reference",
+                502,
+                "The provider referenced an unavailable artifact.",
+            )
+        if not set(proposal.evidence_ids).issubset(evidence_ids):
+            raise ProposalValidationError(
+                "invalid_evidence_reference", 502, "The provider referenced unavailable evidence."
+            )
+        _validate_diff(
+            proposal.unified_diff,
+            artifact.name,
+            source_text,
+            proposal.start_line,
+            proposal.end_line,
+        )
+        return ValidatedProposal(
+            artifact_id=proposal.artifact_id,
+            evidence_ids=proposal.evidence_ids,
+            start_line=proposal.start_line,
+            end_line=proposal.end_line,
+            rationale=redact_for_display(proposal.rationale),
+            unified_diff=proposal.unified_diff,
+        )
+
+
+def create_patch_proposal_service(settings: Settings) -> PatchProposalService:
+    if not settings.openrouter_api_key:
+        raise ProposalValidationError(
+            "analysis_unavailable", 503, "AI analysis is not configured for this server."
+        )
+    return PatchProposalService(
+        OpenRouterClient(
+            settings.openrouter_api_key,
+            settings.openrouter_model,
+            settings.openrouter_timeout_seconds,
+        )
+    )

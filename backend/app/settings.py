@@ -21,6 +21,8 @@ class Settings:
     artifacts_path: Path
     cors_origins: tuple[str, ...]
     openrouter_api_key: str | None
+    openrouter_model: str
+    openrouter_timeout_seconds: float
 
 
 def get_settings() -> Settings:
@@ -29,9 +31,7 @@ def get_settings() -> Settings:
     database_path = Path(
         os.getenv("PROOFPATCH_DATABASE_PATH", "./data/proofpatch.sqlite3")
     ).expanduser()
-    artifacts_path = Path(
-        os.getenv("PROOFPATCH_ARTIFACTS_PATH", "./data/artifacts")
-    ).expanduser()
+    artifacts_path = Path(os.getenv("PROOFPATCH_ARTIFACTS_PATH", "./data/artifacts")).expanduser()
     cors_origins = tuple(
         origin.strip()
         for origin in os.getenv(
@@ -46,4 +46,6 @@ def get_settings() -> Settings:
         artifacts_path=artifacts_path,
         cors_origins=cors_origins,
         openrouter_api_key=os.getenv("PROOFPATCH_OPENROUTER_API_KEY") or None,
+        openrouter_model=os.getenv("PROOFPATCH_OPENROUTER_MODEL", "openai/gpt-4o-mini"),
+        openrouter_timeout_seconds=float(os.getenv("PROOFPATCH_OPENROUTER_TIMEOUT_SECONDS", "20")),
     )
