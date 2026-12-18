@@ -1,340 +1,44 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import { analyzeInvestigation, generatePatchProposal, generateRegressionTestProposal, getInvestigation, verifyProposal } from "../lib/investigations";
+import type { InvestigationDetail, RegressionTestProposal, VerificationRun } from "../lib/investigations";
 
-import {
-  analyzeInvestigation,
-  generatePatchProposal,
-  generateRegressionTestProposal,
-  getInvestigation,
-  verifyProposal,
-} from "../lib/investigations";
-import type { InvestigationDetail } from "../lib/investigations";
+const bytes = (value: number) => value < 1024 ? `${value} B` : `${(value / 1024).toFixed(1)} KiB`;
+const date = (value: string) => { const parsed = new Date(value); return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString(); };
+const evidenceLabel = (value: string) => value.replaceAll("_", " ");
+type VerificationLabel = "RUNNER UNAVAILABLE" | "NOT VERIFIED" | "PASSED" | "FAILED";
+function verificationLabel(run: VerificationRun): VerificationLabel { if (run.outcome === "runner_unavailable") return "RUNNER UNAVAILABLE"; if (run.outcome === "passed" && run.status === "verified") return "PASSED"; if (run.outcome === "failed") return "FAILED"; return "NOT VERIFIED"; }
+function verificationColor(label: VerificationLabel) { return label === "PASSED" ? "var(--emerald)" : label === "RUNNER UNAVAILABLE" ? "var(--warning)" : label === "FAILED" ? "var(--danger)" : "var(--text-secondary)"; }
+function DiffPreview({ diff }: { diff: string }) { return <pre className="code-panel mt-3 max-h-96 overflow-auto p-0 font-mono text-xs leading-6"><code>{diff.split("\n").map((line, index) => <span className={`block whitespace-pre px-4 ${line.startsWith("+") ? "text-[var(--emerald)]" : line.startsWith("-") ? "text-[var(--danger)]" : line.startsWith("@@") ? "text-[var(--teal)]" : "text-[var(--code-text)]"}`} key={`${index}-${line}`}>{line || " "}</span>)}</code></pre>; }
+function ProposalBadge() { return <span className="status-pill px-2.5 py-1" style={{ color: "var(--warning)" }}>PROPOSED · NOT EXECUTED</span>; }
+function TestCard({ proposal, isVerifying, onVerify }: { proposal: RegressionTestProposal; isVerifying: boolean; onVerify: () => void }) { return <article className="mt-5 rounded-xl border p-4 sm:p-5" style={{ borderColor: "var(--border)", background: "var(--surface-muted)" }}><div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between"><div><p className="page-eyebrow">Regression test proposal #{proposal.id}</p><h4 className="mt-2 text-base font-bold" style={{ color: "var(--text-primary)" }}>Focused regression check</h4><p className="panel-copy mt-1">Review this generated test before any isolated runner can execute it.</p></div><div className="flex flex-wrap items-center gap-2"><ProposalBadge /><button className="secondary-button px-3 py-2" disabled={isVerifying} onClick={onVerify} type="button">{isVerifying ? "Checking runner…" : "Verify proposed fix"}</button></div></div><div className="mt-5 grid gap-4 md:grid-cols-2"><div className="rounded-lg border p-4" style={{ borderColor: "var(--border)", background: "var(--surface)" }}><p className="field-help font-bold uppercase tracking-wide">Test purpose</p><p className="panel-copy mt-2">{proposal.purpose}</p></div><div className="rounded-lg border p-4" style={{ borderColor: "var(--border)", background: "var(--surface)" }}><p className="field-help font-bold uppercase tracking-wide">Expected behavior / assertions</p><p className="panel-copy mt-2">{proposal.expected_behavior}</p></div></div><div className="mt-4 flex flex-wrap gap-2"><span className="status-pill px-2 py-1">{proposal.framework}</span>{proposal.evidence_ids.map((id) => <a className="status-pill px-2 py-1 font-mono" href={`#evidence-${id}`} key={id}>{id}</a>)}</div><p className="field-help mt-4 font-bold uppercase tracking-wide">Proposed test code · not executed</p><pre className="code-panel mt-2 max-h-80 overflow-auto whitespace-pre-wrap p-4 text-xs leading-5">{proposal.test_code}</pre><p className="field-help mt-3">Generated {date(proposal.created_at)} · linked patch #{proposal.patch_proposal_id} · hypothesis #{proposal.hypothesis_id}</p></article>; }
+function VerificationCard({ run }: { run: VerificationRun }) { const label = verificationLabel(run); return <article className="file-row p-4 sm:p-5"><div className="flex flex-wrap items-center justify-between gap-3"><span className="status-pill px-2.5 py-1" style={{ color: verificationColor(label) }}>{label}</span><span className="field-help font-mono">Run #{run.id}</span></div><div className="mt-4 grid gap-3 sm:grid-cols-3"><div><p className="field-help">Finished</p><p className="mt-1 text-sm" style={{ color: "var(--text-primary)" }}>{date(run.finished_at)}</p></div><div><p className="field-help">Test proposal</p><p className="mt-1 text-sm" style={{ color: "var(--text-primary)" }}>#{run.test_proposal_id}</p></div><div><p className="field-help">Runner</p><p className="mt-1 text-sm" style={{ color: "var(--text-primary)" }}>{run.runner_version}</p></div></div><p className="panel-copy mt-4">{run.output_summary}</p><p className="field-help mt-2">Outcome: {run.outcome} · exit code: {run.exit_code ?? "—"} · started {date(run.started_at)}</p>{label === "RUNNER UNAVAILABLE" && <p className="mt-3 rounded-lg px-3 py-2 text-sm" style={{ background: "var(--warning-soft)", color: "var(--warning)" }}>No verified isolated execution backend is configured. The test was not executed and this result is not a pass.</p>}</article>; }
 
-function formatBytes(bytes: number): string {
-  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KiB`;
-}
-
-function evidenceLabel(type: string): string {
-  return type.replaceAll("_", " ");
+function PatchProposalIndex({ proposals }: { proposals: InvestigationDetail["proposals"] }) {
+  return <section className="panel mt-5 p-5 sm:p-7"><div className="flex flex-wrap items-end justify-between gap-3"><div><p className="page-eyebrow">Patch review</p><h2 className="mt-2 text-xl font-bold" style={{ color: "var(--text-primary)" }}>Patch Proposals</h2><p className="panel-copy mt-1 max-w-2xl">Persisted AI-generated changes remain unverified until a regression test passes in the isolated runner.</p></div><span className="status-pill px-2.5 py-1">{proposals.length} proposal{proposals.length === 1 ? "" : "s"}</span></div>{proposals.length === 0 ? <p className="panel-copy mt-5 rounded-lg border px-4 py-3" style={{ borderColor: "var(--border)" }}>No patch proposals yet. Generate one from a hypothesis above.</p> : <div className="mt-5 grid gap-3">{proposals.map((proposal) => <a className="file-row block p-4 transition-colors hover:border-[var(--teal)]" href={`#patch-proposal-${proposal.id}`} key={proposal.id}><div className="flex flex-wrap items-center justify-between gap-3"><span className="status-pill px-2.5 py-1" style={{ color: "var(--warning)" }}>PROPOSED CHANGE · UNVERIFIED</span><span className="field-help">Lines {proposal.start_line}–{proposal.end_line} · {proposal.artifact_id}</span></div><p className="panel-copy mt-3">{proposal.rationale}</p><div className="mt-3 flex flex-wrap gap-2">{proposal.evidence_ids.map((id) => <span className="status-pill px-2 py-1 font-mono" key={id}>{id}</span>)}</div><p className="field-help mt-3">Review the full unified diff and linked regression tests in the hypothesis workspace below.</p></a>)}</div>}</section>;
 }
 
 export function InvestigationDetailPage() {
   const { investigationId } = useParams();
-  const [detail, setDetail] = useState<InvestigationDetail | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [analysisError, setAnalysisError] = useState<string | null>(null);
-  const [generatingHypothesisId, setGeneratingHypothesisId] = useState<number | null>(null);
-  const [proposalError, setProposalError] = useState<string | null>(null);
-  const [generatingTestProposalId, setGeneratingTestProposalId] = useState<number | null>(null);
-  const [testProposalError, setTestProposalError] = useState<string | null>(null);
-  const [verificationRunError, setVerificationRunError] = useState<string | null>(null);
-  const [verifyingTestProposalId, setVerifyingTestProposalId] = useState<number | null>(null);
-  const [selectedArtifacts, setSelectedArtifacts] = useState<Record<number, string>>({});
-
-  const refreshDetail = useCallback(async () => {
-    if (!investigationId) return;
-    try {
-      setDetail(await getInvestigation(investigationId));
-    } catch (requestError) {
-      setLoadError(requestError instanceof Error ? requestError.message : "Unable to load this investigation.");
-    } finally {
-      setIsLoading(false);
-    }
-  }, [investigationId]);
-
-  function retryLoading() {
-    setIsLoading(true);
-    setLoadError(null);
-    void refreshDetail();
-  }
-
-  useEffect(() => {
-    if (!investigationId) return;
-    let active = true;
-    getInvestigation(investigationId)
-      .then((item) => {
-        if (active) setDetail(item);
-      })
-      .catch((requestError: unknown) => {
-        if (active) setLoadError(requestError instanceof Error ? requestError.message : "Unable to load this investigation.");
-      })
-      .finally(() => {
-        if (active) setIsLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [investigationId]);
-
-  async function handleAnalysis() {
-    if (!investigationId || !detail) return;
-    setIsAnalyzing(true);
-    setAnalysisError(null);
-    try {
-      await analyzeInvestigation(investigationId);
-      await refreshDetail();
-    } catch (requestError) {
-      setAnalysisError(
-        requestError instanceof Error ? requestError.message : "Unable to analyze this investigation.",
-      );
-    } finally {
-      setIsAnalyzing(false);
-    }
-  }
-
-  async function handleProposal(hypothesisId: number, artifactId: string) {
-    if (!investigationId || !artifactId) return;
-    setGeneratingHypothesisId(hypothesisId);
-    setProposalError(null);
-    try {
-      await generatePatchProposal(investigationId, hypothesisId, artifactId);
-      await refreshDetail();
-    } catch (requestError) {
-      setProposalError(
-        requestError instanceof Error ? requestError.message : "Unable to generate a patch proposal.",
-      );
-    } finally {
-      setGeneratingHypothesisId(null);
-    }
-  }
-
-  async function handleTestProposal(proposalId: number) {
-    if (!investigationId) return;
-    setGeneratingTestProposalId(proposalId);
-    setTestProposalError(null);
-    try {
-      await generateRegressionTestProposal(investigationId, proposalId);
-      await refreshDetail();
-    } catch (requestError) {
-      setTestProposalError(
-        requestError instanceof Error ? requestError.message : "Unable to generate a regression test proposal.",
-      );
-    } finally {
-      setGeneratingTestProposalId(null);
-    }
-  }
-
-  async function handleVerification(proposalId: number, testProposalId: number) {
-    if (!investigationId) return;
-    setVerifyingTestProposalId(testProposalId);
-    setVerificationRunError(null);
-    try {
-      await verifyProposal(investigationId, proposalId, testProposalId);
-      await refreshDetail();
-    } catch (requestError) {
-      setVerificationRunError(
-        requestError instanceof Error ? requestError.message : "Unable to record verification.",
-      );
-    } finally {
-      setVerifyingTestProposalId(null);
-    }
-  }
-
-  function verificationLabel(outcome: string, status: string): string {
-    if (outcome === "runner_unavailable") return "RUNNER UNAVAILABLE";
-    if (outcome === "passed" && status === "verified") return "PASSED";
-    if (outcome === "failed") return "FAILED";
-    if (outcome === "timeout") return "NOT VERIFIED · TIMEOUT";
-    return "NOT VERIFIED";
-  }
-
-  if (isLoading) return <p className="mx-auto max-w-5xl text-sm text-slate-400">Loading investigation…</p>;
-  if (loadError) {
-    return (
-      <section className="mx-auto max-w-5xl rounded-lg border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
-        <p>{loadError}</p>
-        <button className="mt-3 font-semibold text-cyan-200 hover:text-cyan-100" onClick={retryLoading} type="button">Retry loading</button>
-      </section>
-    );
-  }
+  const [detail, setDetail] = useState<InvestigationDetail | null>(null); const [loadError, setLoadError] = useState<string | null>(null); const [isLoading, setIsLoading] = useState(true); const [isAnalyzing, setIsAnalyzing] = useState(false); const [analysisError, setAnalysisError] = useState<string | null>(null); const [generatingHypothesisId, setGeneratingHypothesisId] = useState<number | null>(null); const [proposalError, setProposalError] = useState<string | null>(null); const [generatingTestProposalId, setGeneratingTestProposalId] = useState<number | null>(null); const [testProposalError, setTestProposalError] = useState<string | null>(null); const [verificationRunError, setVerificationRunError] = useState<string | null>(null); const [verifyingTestProposalId, setVerifyingTestProposalId] = useState<number | null>(null); const [selectedArtifacts, setSelectedArtifacts] = useState<Record<number, string>>({});
+  const refreshDetail = useCallback(async () => { if (!investigationId) return; try { setDetail(await getInvestigation(investigationId)); } catch (error) { setLoadError(error instanceof Error ? error.message : "Unable to load this investigation."); } finally { setIsLoading(false); } }, [investigationId]);
+  const retryLoading = () => { setIsLoading(true); setLoadError(null); void refreshDetail(); };
+  useEffect(() => { if (!investigationId) return; let active = true; getInvestigation(investigationId).then((item) => { if (active) setDetail(item); }).catch((error: unknown) => { if (active) setLoadError(error instanceof Error ? error.message : "Unable to load this investigation."); }).finally(() => { if (active) setIsLoading(false); }); return () => { active = false; }; }, [investigationId]);
+  async function handleAnalysis() { if (!investigationId || !detail) return; setIsAnalyzing(true); setAnalysisError(null); try { await analyzeInvestigation(investigationId); await refreshDetail(); } catch (error) { setAnalysisError(error instanceof Error ? error.message : "Unable to analyze this investigation."); } finally { setIsAnalyzing(false); } }
+  async function handleProposal(hypothesisId: number, artifactId: string) { if (!investigationId || !artifactId) return; setGeneratingHypothesisId(hypothesisId); setProposalError(null); try { await generatePatchProposal(investigationId, hypothesisId, artifactId); await refreshDetail(); } catch (error) { setProposalError(error instanceof Error ? error.message : "Unable to generate a patch proposal."); } finally { setGeneratingHypothesisId(null); } }
+  async function handleTestProposal(proposalId: number) { if (!investigationId) return; setGeneratingTestProposalId(proposalId); setTestProposalError(null); try { await generateRegressionTestProposal(investigationId, proposalId); await refreshDetail(); } catch (error) { setTestProposalError(error instanceof Error ? error.message : "Unable to generate a regression test proposal."); } finally { setGeneratingTestProposalId(null); } }
+  async function handleVerification(proposalId: number, testProposalId: number) { if (!investigationId) return; setVerifyingTestProposalId(testProposalId); setVerificationRunError(null); try { await verifyProposal(investigationId, proposalId, testProposalId); await refreshDetail(); } catch (error) { setVerificationRunError(error instanceof Error ? error.message : "Unable to record verification."); } finally { setVerifyingTestProposalId(null); } }
+  if (isLoading) return <section className="page-shell"><div className="panel p-6"><div className="skeleton h-5 w-1/3" /><div className="skeleton mt-4 h-10 w-2/3" /><div className="skeleton mt-4 h-4 w-1/2" /></div></section>;
+  if (loadError) return <section className="page-shell"><div className="alert-error flex flex-col items-start gap-4 px-5 py-4 sm:flex-row sm:items-center" role="alert"><span>{loadError}</span><button className="secondary-button px-3 py-2" onClick={retryLoading} type="button">Retry loading</button></div></section>;
   if (!detail) return null;
-
-  const canAnalyze = detail.evidence.length > 0;
-
-  return (
-    <section className="mx-auto max-w-5xl">
-      <Link className="text-sm font-semibold text-cyan-300 hover:text-cyan-200" to="/investigations">← All investigations</Link>
-      <p className="mt-7 font-mono text-xs font-semibold uppercase tracking-[0.18em] text-cyan-300">Persisted record</p>
-      <h1 className="mt-3 break-all font-mono text-2xl font-semibold text-white">{detail.id}</h1>
-      <p className="mt-3 text-sm text-slate-400">Created {new Date(detail.created_at).toLocaleString()} · {detail.file_count} file{detail.file_count === 1 ? "" : "s"} · {detail.status}</p>
-
-      <section className="mt-8 rounded-xl border border-amber-400/30 bg-amber-400/5 p-5">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <p className="font-mono text-xs font-semibold uppercase tracking-[0.16em] text-amber-200">AI investigation</p>
-            <h2 className="mt-2 text-lg font-semibold text-white">Unverified hypotheses</h2>
-            <p className="mt-1 max-w-2xl text-sm leading-6 text-slate-400">AI suggestions are separate from observed evidence. They are not confirmed causes and do not verify a fix.</p>
-          </div>
-          <button
-            className="rounded-lg bg-amber-300 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-amber-200 disabled:cursor-not-allowed disabled:opacity-50"
-            disabled={!canAnalyze || isAnalyzing}
-            onClick={() => void handleAnalysis()}
-            type="button"
-          >
-            {isAnalyzing ? "Analyzing evidence…" : detail.hypotheses.length > 0 ? "Analyze again" : "Analyze investigation"}
-          </button>
-        </div>
-        {!canAnalyze && <p className="mt-4 text-sm text-amber-100">Analysis needs observed evidence. This intake has no extractable evidence to send.</p>}
-        {analysisError && (
-          <div className="mt-4 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-200">
-            <p>{analysisError}</p>
-            <button className="mt-2 font-semibold text-cyan-200 hover:text-cyan-100" disabled={isAnalyzing} onClick={() => void handleAnalysis()} type="button">Retry analysis</button>
-          </div>
-        )}
-        {detail.hypotheses.length === 0 && !isAnalyzing && !analysisError && canAnalyze && <p className="mt-4 text-sm text-slate-400">No AI hypotheses have been requested yet.</p>}
-        {detail.hypotheses.length > 0 && (
-          <div className="mt-5 space-y-3">
-            {detail.hypotheses.map((hypothesis) => {
-              const supportingArtifacts = detail.files.filter((file) => detail.evidence.some(
-                (item) => hypothesis.evidence_ids.includes(item.id) && item.source_artifact_id === file.id,
-              ));
-              const selectedArtifact = selectedArtifacts[hypothesis.id] ?? supportingArtifacts[0]?.id ?? "";
-              const proposals = detail.proposals.filter((proposal) => proposal.hypothesis_id === hypothesis.id);
-              return (
-              <article className="rounded-xl border border-amber-400/20 bg-slate-950/60 p-4" key={hypothesis.id}>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <span className="rounded-full border border-amber-300/40 bg-amber-300/10 px-2 py-1 text-xs font-bold tracking-wide text-amber-100">AI HYPOTHESIS · UNVERIFIED</span>
-                  <span className="text-xs font-semibold capitalize text-slate-400">{hypothesis.confidence} confidence</span>
-                </div>
-                <h3 className="mt-3 text-base font-semibold text-white">{hypothesis.claim}</h3>
-                <p className="mt-2 text-sm leading-6 text-slate-300">{hypothesis.rationale}</p>
-                <div className="mt-4 border-t border-slate-800 pt-3">
-                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Supporting observed evidence</p>
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    {hypothesis.evidence_ids.map((evidenceId) => (
-                      <a className="rounded bg-cyan-400/10 px-2 py-1 font-mono text-xs text-cyan-200 hover:bg-cyan-400/20" href={`#evidence-${evidenceId}`} key={evidenceId}>{evidenceId}</a>
-                    ))}
-                  </div>
-                </div>
-                <div className="mt-4 border-t border-slate-800 pt-3">
-                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Evidence-linked proposed change</p>
-                  {supportingArtifacts.length === 0 ? (
-                    <p className="mt-2 text-sm text-slate-500">No uploaded source artifact is directly referenced by this hypothesis's evidence.</p>
-                  ) : (
-                    <div className="mt-2 flex flex-wrap items-center gap-2">
-                      <select
-                        aria-label={`Target artifact for hypothesis ${hypothesis.id}`}
-                        className="rounded-md border border-slate-700 bg-slate-900 px-2 py-2 text-sm text-slate-200"
-                        onChange={(event) => setSelectedArtifacts((current) => ({ ...current, [hypothesis.id]: event.target.value }))}
-                        value={selectedArtifact}
-                      >
-                        {supportingArtifacts.map((file) => <option key={file.id} value={file.id}>{file.name}</option>)}
-                      </select>
-                      <button
-                        className="rounded-md border border-cyan-300/40 px-3 py-2 text-sm font-semibold text-cyan-100 hover:bg-cyan-300/10 disabled:cursor-not-allowed disabled:opacity-50"
-                        disabled={generatingHypothesisId !== null}
-                        onClick={() => void handleProposal(hypothesis.id, selectedArtifact)}
-                        type="button"
-                      >
-                        {generatingHypothesisId === hypothesis.id ? "Generating proposal…" : "Generate proposed change"}
-                      </button>
-                    </div>
-                  )}
-                  {proposalError && generatingHypothesisId === null && <p className="mt-2 text-sm text-rose-200">{proposalError}</p>}
-                  {proposals.length > 0 && (
-                    <div className="mt-4 space-y-3">
-                      {proposals.map((proposal) => (
-                        <article className="rounded-lg border border-cyan-300/20 bg-slate-900/70 p-3" key={proposal.id}>
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="rounded-full border border-cyan-300/40 bg-cyan-300/10 px-2 py-1 text-xs font-bold tracking-wide text-cyan-100">AI-GENERATED · UNVERIFIED</span>
-                            <span className="font-mono text-xs text-slate-500">Lines {proposal.start_line}–{proposal.end_line}</span>
-                          </div>
-                          <p className="mt-3 text-sm leading-6 text-slate-300">{proposal.rationale}</p>
-                          <p className="mt-3 text-xs font-semibold uppercase tracking-wide text-slate-500">Supporting observed evidence</p>
-                          <div className="mt-2 flex flex-wrap gap-2">{proposal.evidence_ids.map((id) => <a className="rounded bg-cyan-400/10 px-2 py-1 font-mono text-xs text-cyan-200" href={`#evidence-${id}`} key={id}>{id}</a>)}</div>
-                          <p className="mt-3 text-xs font-semibold uppercase tracking-wide text-slate-500">Unified diff preview · not applied</p>
-                          <pre className="mt-2 max-h-80 overflow-auto whitespace-pre rounded-md bg-slate-950 p-3 text-xs leading-5 text-slate-300">{proposal.unified_diff}</pre>
-                          <div className="mt-4 border-t border-slate-800 pt-3">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Regression test proposal</p>
-                              <button
-                                className="rounded-md border border-violet-300/40 px-3 py-2 text-sm font-semibold text-violet-100 hover:bg-violet-300/10 disabled:cursor-not-allowed disabled:opacity-50"
-                                disabled={generatingTestProposalId !== null}
-                                onClick={() => void handleTestProposal(proposal.id)}
-                                type="button"
-                              >
-                                {generatingTestProposalId === proposal.id ? "Generating test…" : "Generate regression test"}
-                              </button>
-                            </div>
-                            {testProposalError && generatingTestProposalId === null && <p className="mt-2 text-sm text-rose-200">{testProposalError}</p>}
-                            {detail.test_proposals.filter((test) => test.patch_proposal_id === proposal.id).map((test) => (
-                              <article className="mt-3 rounded-lg border border-violet-300/20 bg-slate-950/70 p-3" key={test.id}>
-                                <span className="rounded-full border border-violet-300/40 bg-violet-300/10 px-2 py-1 text-xs font-bold tracking-wide text-violet-100">AI-GENERATED · UNVERIFIED</span>
-                                <p className="mt-3 text-sm text-slate-300"><strong className="text-slate-100">Purpose:</strong> {test.purpose}</p>
-                                <p className="mt-2 text-sm text-slate-300"><strong className="text-slate-100">Expected behavior:</strong> {test.expected_behavior}</p>
-                                <p className="mt-2 text-xs uppercase tracking-wide text-slate-500">{test.framework} · evidence: {test.evidence_ids.join(", ")}</p>
-                                <p className="mt-3 text-xs font-semibold uppercase tracking-wide text-slate-500">Proposed test code · not executed</p>
-                                <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap rounded-md bg-slate-950 p-3 text-xs leading-5 text-slate-300">{test.test_code}</pre>
-                                <button
-                                  className="mt-3 rounded-md border border-rose-300/40 px-3 py-2 text-sm font-semibold text-rose-100 hover:bg-rose-300/10 disabled:cursor-not-allowed disabled:opacity-50"
-                                  disabled={verifyingTestProposalId !== null}
-                                  onClick={() => void handleVerification(proposal.id, test.id)}
-                                  type="button"
-                                >
-                                  {verifyingTestProposalId === test.id ? "Checking runner…" : "Verify proposed fix"}
-                                </button>
-                                {verificationRunError && verifyingTestProposalId === null && <p className="mt-2 text-sm text-rose-200">{verificationRunError}</p>}
-                              </article>
-                            ))}
-                          </div>
-                        </article>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      <section className="mt-8 rounded-xl border border-slate-800 bg-slate-900/30 p-5">
-        <h2 className="text-lg font-semibold text-white">Verification results</h2>
-        <p className="mt-1 text-sm text-slate-400">Only persisted runner results appear here. Proposed tests are never treated as passed before execution.</p>
-        {detail.verification_runs.length === 0 ? (
-          <p className="mt-4 text-sm text-slate-500">No verification runs recorded.</p>
-        ) : (
-          <div className="mt-4 space-y-3">
-            {detail.verification_runs.map((run) => (
-              <article className="rounded-lg border border-slate-800 bg-slate-950/60 p-4" key={run.id}>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className={`rounded-full px-2 py-1 text-xs font-bold tracking-wide ${run.outcome === "passed" && run.status === "verified" ? "bg-emerald-400/10 text-emerald-200" : "bg-rose-400/10 text-rose-200"}`}>{verificationLabel(run.outcome, run.status)}</span>
-                  <span className="font-mono text-xs text-slate-500">Run {run.id} · test {run.test_proposal_id}</span>
-                </div>
-                <p className="mt-3 text-sm text-slate-300">{run.output_summary}</p>
-                <p className="mt-2 text-xs text-slate-500">Outcome: {run.outcome} · exit code: {run.exit_code ?? "—"} · runner: {run.runner_version}</p>
-                {run.outcome === "runner_unavailable" && <p className="mt-3 text-sm text-amber-200">Verification is unavailable because no verified isolated execution backend is configured. The test was not executed and this result is not a pass.</p>}
-              </article>
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section className="mt-8 rounded-xl border border-slate-800 bg-slate-900/30 p-5">
-        <h2 className="text-sm font-semibold text-white">Stored file metadata</h2>
-        <p className="mt-1 text-xs text-slate-500">Private source contents and storage paths are intentionally not exposed here.</p>
-        <ul className="mt-4 divide-y divide-slate-800">
-          {detail.files.map((file) => <li className="flex justify-between gap-4 py-3 font-mono text-sm text-slate-300" key={file.id}><span className="truncate">{file.name}</span><span className="shrink-0 text-slate-500">{formatBytes(file.size_bytes)}</span></li>)}
-        </ul>
-      </section>
-
-      <section className="mt-8">
-        <h2 className="text-lg font-semibold text-white">Observed evidence</h2>
-        <p className="mt-1 text-sm text-slate-400">Deterministic extraction only. These records do not establish a root cause or a verified fix.</p>
-        {detail.evidence.length === 0 ? <p className="mt-5 text-sm text-slate-500">No structured evidence was extracted.</p> : (
-          <div className="mt-5 space-y-3">
-            {detail.evidence.map((item) => (
-              <article className="rounded-xl border border-slate-800 bg-slate-900/30 p-4" id={`evidence-${item.id}`} key={item.id}>
-                <div className="flex flex-wrap items-center justify-between gap-2"><span className="rounded-full bg-cyan-400/10 px-2 py-1 text-xs font-semibold capitalize text-cyan-200">{evidenceLabel(item.type)}</span><span className="font-mono text-xs text-slate-500">{item.id}{item.file_reference ? ` · ${item.file_reference}${item.start_line ? `:${item.start_line}` : ""}` : ""}</span></div>
-                <pre className="mt-3 max-h-56 overflow-auto whitespace-pre-wrap rounded-md bg-slate-950 p-3 text-xs leading-5 text-slate-300">{item.content}</pre>
-              </article>
-            ))}
-          </div>
-        )}
-      </section>
-    </section>
-  );
+  const canAnalyze = detail.evidence.length > 0; const totalBytes = detail.files.reduce((sum, file) => sum + file.size_bytes, 0); const latestRun = [...detail.verification_runs].sort((a, b) => new Date(b.finished_at).getTime() - new Date(a.finished_at).getTime())[0]; const latestLabel = latestRun ? verificationLabel(latestRun) : "NOT VERIFIED"; const testsByPatch = new Map<number, RegressionTestProposal[]>(); detail.test_proposals.forEach((test) => testsByPatch.set(test.patch_proposal_id, [...(testsByPatch.get(test.patch_proposal_id) ?? []), test]));
+  return <section className="page-shell">
+    <Link className="text-sm font-bold" style={{ color: "var(--teal)" }} to="/investigations">← All investigations</Link>
+    <header className="panel mt-5 p-5 sm:p-7"><div className="flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between"><div className="min-w-0"><p className="page-eyebrow">Investigation workspace</p><h1 className="page-title break-words">Investigation</h1><p className="history-id mt-3">{detail.id}</p><p className="panel-copy mt-3">Created {date(detail.created_at)}</p></div><div className="flex flex-wrap items-center gap-2"><span className="status-pill px-3 py-1.5">{detail.status}</span><span className="status-pill px-3 py-1.5">{detail.file_count} file{detail.file_count === 1 ? "" : "s"}</span></div></div><div className="mt-6 grid gap-3 border-t pt-5 sm:grid-cols-3" style={{ borderColor: "var(--border)" }}><div><p className="field-help">Artifacts</p><p className="mt-1 text-sm font-bold" style={{ color: "var(--text-primary)" }}>{detail.files.length} uploaded</p></div><div><p className="field-help">Private source size</p><p className="mt-1 text-sm font-bold" style={{ color: "var(--text-primary)" }}>{bytes(totalBytes)}</p></div><div><p className="field-help">Observed evidence</p><p className="mt-1 text-sm font-bold" style={{ color: "var(--text-primary)" }}>{detail.evidence.length} record{detail.evidence.length === 1 ? "" : "s"}</p></div></div></header>
+    <section className="panel mt-5 p-5 sm:p-7"><div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between"><div><p className="page-eyebrow">AI analysis</p><h2 className="mt-2 text-xl font-bold" style={{ color: "var(--text-primary)" }}>Unverified hypotheses</h2><p className="panel-copy mt-1 max-w-2xl">Model suggestions remain separate from observed evidence and never establish a verified fix by themselves.</p></div><button className="primary-button shrink-0 px-4 py-3" disabled={!canAnalyze || isAnalyzing} onClick={() => void handleAnalysis()} type="button">{isAnalyzing ? "Analyzing evidence…" : detail.hypotheses.length > 0 ? "Analyze again" : "Analyze investigation"}</button></div>{!canAnalyze && <p className="alert-error mt-5 px-4 py-3">Analysis needs observed evidence. This intake has no extractable evidence to send.</p>}{analysisError && <div className="alert-error mt-5 flex items-center justify-between gap-3 px-4 py-3"><span>{analysisError}</span><button className="secondary-button px-3 py-2" disabled={isAnalyzing} onClick={() => void handleAnalysis()} type="button">Retry</button></div>}{detail.hypotheses.length === 0 && !isAnalyzing && !analysisError && canAnalyze && <p className="panel-copy mt-5">No AI hypotheses have been requested yet.</p>}{detail.hypotheses.length > 0 && <div className="mt-6 space-y-4">{detail.hypotheses.map((hypothesis) => { const supportingArtifacts = detail.files.filter((file) => detail.evidence.some((item) => hypothesis.evidence_ids.includes(item.id) && item.source_artifact_id === file.id)); const selectedArtifact = selectedArtifacts[hypothesis.id] ?? supportingArtifacts[0]?.id ?? ""; const proposals = detail.proposals.filter((proposal) => proposal.hypothesis_id === hypothesis.id); return <article className="rounded-xl border p-4 sm:p-5" style={{ borderColor: "var(--border)", background: "var(--surface-muted)" }} key={hypothesis.id}><div className="flex flex-wrap items-center justify-between gap-3"><span className="status-pill px-2.5 py-1" style={{ color: "var(--warning)" }}>AI-GENERATED · UNVERIFIED</span><span className="field-help">{hypothesis.confidence} confidence</span></div><h3 className="mt-4 text-base font-bold" style={{ color: "var(--text-primary)" }}>{hypothesis.claim}</h3><p className="panel-copy mt-2">{hypothesis.rationale}</p><div className="mt-4 border-t pt-4" style={{ borderColor: "var(--border)" }}><p className="field-help font-bold uppercase tracking-wide">Supporting evidence</p><div className="mt-2 flex flex-wrap gap-2">{hypothesis.evidence_ids.map((id) => <a className="status-pill px-2 py-1 font-mono" href={`#evidence-${id}`} key={id}>{id}</a>)}</div></div>{supportingArtifacts.length > 0 && <div className="mt-4 flex flex-wrap items-center gap-2"><select aria-label={`Target artifact for hypothesis ${hypothesis.id}`} className="text-input px-3 py-2 text-sm" onChange={(event) => setSelectedArtifacts((current) => ({ ...current, [hypothesis.id]: event.target.value }))} value={selectedArtifact}>{supportingArtifacts.map((file) => <option key={file.id} value={file.id}>{file.name}</option>)}</select><button className="secondary-button px-3 py-2" disabled={generatingHypothesisId !== null} onClick={() => void handleProposal(hypothesis.id, selectedArtifact)} type="button">{generatingHypothesisId === hypothesis.id ? "Generating…" : "Generate proposed change"}</button></div>}{supportingArtifacts.length === 0 && <p className="field-help mt-4">No uploaded source artifact is directly referenced by this hypothesis.</p>}{proposalError && generatingHypothesisId === null && <p className="alert-error mt-4 px-3 py-2">{proposalError}</p>}{proposals.map((proposal) => <div className="panel mt-5 p-4" key={proposal.id}><div className="flex flex-wrap items-center justify-between gap-3"><span className="status-pill px-2.5 py-1" style={{ color: "var(--teal)" }}>PROPOSED CHANGE · UNVERIFIED</span><span className="field-help">Lines {proposal.start_line}–{proposal.end_line} · {proposal.artifact_id}</span></div><p className="panel-copy mt-3">{proposal.rationale}</p><div className="mt-3 flex flex-wrap gap-2">{proposal.evidence_ids.map((id) => <a className="status-pill px-2 py-1 font-mono" href={`#evidence-${id}`} key={id}>{id}</a>)}</div><p className="field-help mt-4 font-bold uppercase tracking-wide">Unified diff preview · not applied</p><DiffPreview diff={proposal.unified_diff} />{(testsByPatch.get(proposal.id) ?? []).map((test) => <TestCard key={test.id} isVerifying={verifyingTestProposalId === test.id} onVerify={() => void handleVerification(proposal.id, test.id)} proposal={test} />)}<div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"><p className="field-help">Generated tests remain review-only until a secure runner records a result.</p>{!testsByPatch.has(proposal.id) && <button className="secondary-button self-start px-3 py-2 sm:self-auto" disabled={generatingTestProposalId !== null} onClick={() => void handleTestProposal(proposal.id)} type="button">{generatingTestProposalId === proposal.id ? "Generating test…" : "Generate regression test"}</button>}</div>{testProposalError && generatingTestProposalId === null && <p className="alert-error mt-3 px-3 py-2">{testProposalError}</p>}</div>)}</article>; })}</div>}</section>
+     <PatchProposalIndex proposals={detail.proposals} />
+     <section className="panel mt-5 p-5 sm:p-7"><div className="flex flex-col gap-5 lg:flex-row lg:items-start lg:justify-between"><div><p className="page-eyebrow">Verification overview</p><h2 className="mt-2 text-xl font-bold" style={{ color: "var(--text-primary)" }}>Latest runner result</h2><p className="panel-copy mt-1 max-w-2xl">Verification is authoritative only when the backend records a result from the isolated runner.</p></div><div className="rounded-xl border px-5 py-4 text-center" style={{ borderColor: "var(--border)", background: "var(--surface-muted)" }}><p className="field-help font-bold uppercase tracking-wide">Current status</p><p className="mt-2 text-lg font-black" style={{ color: verificationColor(latestLabel) }}>{latestLabel}</p></div></div>{latestRun ? <div className="mt-5 grid gap-3 sm:grid-cols-3"><div className="file-row p-4"><p className="field-help">Latest run</p><p className="mt-1 text-sm font-bold" style={{ color: "var(--text-primary)" }}>#{latestRun.id}</p></div><div className="file-row p-4"><p className="field-help">Finished</p><p className="mt-1 text-sm" style={{ color: "var(--text-primary)" }}>{date(latestRun.finished_at)}</p></div><div className="file-row p-4"><p className="field-help">Scope</p><p className="mt-1 text-sm" style={{ color: "var(--text-primary)" }}>Test #{latestRun.test_proposal_id}</p></div></div> : <p className="panel-copy mt-5 rounded-lg border px-4 py-3" style={{ borderColor: "var(--border)" }}>No verification has been recorded. Proposed tests remain NOT VERIFIED and have not been executed.</p>}{verificationRunError && <p className="alert-error mt-4 px-3 py-2" role="alert">{verificationRunError}</p>}<div className="mt-7 border-t pt-6" style={{ borderColor: "var(--border)" }}><div className="flex flex-wrap items-end justify-between gap-3"><div><p className="page-eyebrow">Verification history</p><h3 className="mt-2 text-lg font-bold" style={{ color: "var(--text-primary)" }}>Recorded attempts</h3></div><span className="status-pill px-2 py-1">{detail.verification_runs.length} run{detail.verification_runs.length === 1 ? "" : "s"}</span></div>{detail.verification_runs.length === 0 ? <p className="panel-copy mt-4">Verification attempts will appear here after the backend receives a request.</p> : <div className="mt-4 space-y-3">{detail.verification_runs.map((run) => <VerificationCard key={run.id} run={run} />)}</div>}</div></section>
+    <section className="panel mt-5 p-5 sm:p-7"><div className="flex flex-wrap items-end justify-between gap-3"><div><p className="page-eyebrow">Private artifacts</p><h2 className="mt-2 text-xl font-bold" style={{ color: "var(--text-primary)" }}>Stored artifact metadata</h2></div><p className="field-help">Source contents and storage paths remain private.</p></div><div className="mt-5 grid gap-3 md:grid-cols-2">{detail.files.map((file) => <article className="file-row p-4" key={file.id}><div className="flex items-start justify-between gap-3"><p className="file-name break-all">{file.name}</p><span className="file-meta shrink-0">{bytes(file.size_bytes)}</span></div><p className="field-help mt-3 break-all font-mono">ID · {file.id}</p><p className="field-help mt-1 break-all font-mono">SHA · {file.sha256}</p></article>)}</div></section>
+    <section className="mt-8"><div className="flex flex-wrap items-end justify-between gap-3"><div><p className="page-eyebrow">Observed evidence</p><h2 className="mt-2 text-xl font-bold" style={{ color: "var(--text-primary)" }}>Deterministic records</h2><p className="panel-copy mt-1">Directly extracted from the submitted log and source files. These records do not establish a root cause.</p></div><span className="status-pill px-2.5 py-1">{detail.evidence.length} records</span></div>{detail.evidence.length === 0 ? <div className="panel mt-4 p-5"><p className="panel-copy">No structured evidence was extracted.</p></div> : <div className="mt-4 grid gap-3">{detail.evidence.map((item) => <article className="panel p-4 sm:p-5" id={`evidence-${item.id}`} key={item.id}><div className="flex flex-wrap items-center justify-between gap-2"><span className="status-pill px-2 py-1" style={{ color: "var(--teal)" }}>{evidenceLabel(item.type)}</span><span className="field-help font-mono">{item.id}{item.file_reference ? ` · ${item.file_reference}${item.start_line ? `:${item.start_line}` : ""}` : ""}</span></div><pre className="code-panel mt-4 max-h-64 overflow-auto whitespace-pre-wrap p-4 text-xs leading-5">{item.content}</pre><div className="mt-3 flex flex-wrap gap-3"><span className="field-help">Method · {item.extraction_method}</span>{item.occurrence_count > 1 && <span className="field-help">Observed {item.occurrence_count} times</span>}</div></article>)}</div>}</section>
+  </section>;
 }

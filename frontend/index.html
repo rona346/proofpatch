@@ -5,6 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="ProofPatch — Find the Cause. Prove the Fix." />
     <title>ProofPatch</title>
+    <script>
+      try {
+        const theme = window.localStorage.getItem("proofpatch-theme");
+        document.documentElement.dataset.theme = theme === "dark" ? "dark" : "light";
+      } catch {
+        document.documentElement.dataset.theme = "light";
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>
