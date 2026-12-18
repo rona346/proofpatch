@@ -23,6 +23,9 @@ class Settings:
     openrouter_api_key: str | None
     openrouter_model: str
     openrouter_timeout_seconds: float
+    runner_url: str | None
+    runner_api_key: str | None
+    runner_timeout_seconds: float
 
 
 def get_settings() -> Settings:
@@ -48,4 +51,7 @@ def get_settings() -> Settings:
         openrouter_api_key=os.getenv("PROOFPATCH_OPENROUTER_API_KEY") or None,
         openrouter_model=os.getenv("PROOFPATCH_OPENROUTER_MODEL", "openai/gpt-4o-mini"),
         openrouter_timeout_seconds=float(os.getenv("PROOFPATCH_OPENROUTER_TIMEOUT_SECONDS", "20")),
+        runner_url=os.getenv("PROOFPATCH_RUNNER_URL") or None,
+        runner_api_key=os.getenv("PROOFPATCH_RUNNER_API_KEY") or None,
+        runner_timeout_seconds=float(os.getenv("PROOFPATCH_RUNNER_TIMEOUT_SECONDS", "35")),
     )

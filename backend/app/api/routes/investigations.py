@@ -31,12 +31,14 @@ from app.proposals.test_service import (
     create_test_proposal_service,
 )
 from app.settings import get_settings
+from app.verification.remote import create_remote_runner
 from app.verification.runner import (
     RunnerUnavailable,
     SecureVerificationRunner,
     UnsafeRunnerInput,
     VerificationRequest,
     unavailable_result,
+    verification_hashes,
 )
 
 router = APIRouter(prefix="/api/investigations", tags=["investigations"])
@@ -167,10 +169,21 @@ class VerificationRunResponse(BaseModel):
     runner_version: str
     started_at: str
     finished_at: str
+    patch_sha256: str | None = None
+    test_sha256: str | None = None
+    provenance_available: bool = False
 
     @classmethod
     def from_run(cls, run: VerificationRun) -> VerificationRunResponse:
-        return cls(**run.__dict__)
+        return cls(
+            **run.__dict__,
+            provenance_available=(
+                run.patch_snapshot is not None
+                and run.test_snapshot is not None
+                and run.patch_sha256 is not None
+                and run.test_sha256 is not None
+            ),
+        )
 
 
 class InvestigationDetailResponse(InvestigationSummaryResponse):
@@ -402,16 +415,36 @@ def verify_proposal(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="A generated regression test proposal is required before verification.",
         )
-    request = VerificationRequest(
+    artifact = next((item for item in detail.artifacts if item.id == patch.artifact_id), None)
+    if artifact is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="The patch artifact is unavailable.",
+        )
+    try:
+        source_text = PrivateArtifactStore(settings.artifacts_path).read_text(
+            investigation_id, artifact
+        )
+    except IntakeValidationError as error:
+        raise HTTPException(status_code=error.status_code, detail=error.message) from error
+    verification_request = VerificationRequest(
         investigation_id=investigation_id,
         patch_proposal_id=patch.id,
         test_proposal_id=test.id,
-        artifact_names=tuple(item.name for item in detail.artifacts),
+        artifact_names=(artifact.name,),
         unified_diff=patch.unified_diff,
         test_code=test.test_code,
+        artifact_contents=((artifact.name, source_text.encode("utf-8")),),
     )
+    patch_sha256, test_sha256 = verification_hashes(verification_request)
     try:
-        result = SecureVerificationRunner().run(request)
+        result = SecureVerificationRunner(
+            create_remote_runner(
+                settings.runner_url,
+                settings.runner_api_key,
+                settings.runner_timeout_seconds,
+            )
+        ).run(verification_request)
     except RunnerUnavailable as error:
         result = unavailable_result(str(error))
     except UnsafeRunnerInput as error:
@@ -429,5 +462,9 @@ def verify_proposal(
         result.runner_version,
         result.started_at,
         result.finished_at,
+        verification_request.unified_diff,
+        verification_request.test_code,
+        patch_sha256,
+        test_sha256,
     )
     return VerificationRunResponse.from_run(stored)

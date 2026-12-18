@@ -6,6 +6,7 @@ unless a separately reviewed isolation backend is detected and injected.
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import subprocess
 import tempfile
@@ -36,6 +37,7 @@ class VerificationRequest:
     artifact_names: tuple[str, ...]
     unified_diff: str
     test_code: str
+    artifact_contents: tuple[tuple[str, bytes], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,17 @@ class VerificationResult:
     runner_version: str
     started_at: str
     finished_at: str
+    patch_sha256: str | None = None
+    test_sha256: str | None = None
+
+
+def verification_hashes(request: VerificationRequest) -> tuple[str, str]:
+    """Hash the exact UTF-8 strings that are sent to the isolated runner."""
+
+    return (
+        hashlib.sha256(request.unified_diff.encode("utf-8")).hexdigest(),
+        hashlib.sha256(request.test_code.encode("utf-8")).hexdigest(),
+    )
 
 
 def validate_result(result: VerificationResult) -> None:
@@ -85,6 +98,19 @@ def validate_request(request: VerificationRequest) -> None:
         raise UnsafeRunnerInput("Verification inputs exceed the configured limits.")
     if "\x00" in request.unified_diff or "\x00" in request.test_code:
         raise UnsafeRunnerInput("Verification inputs contain invalid characters.")
+    if request.artifact_contents:
+        if len(request.artifact_contents) != len(request.artifact_names):
+            raise UnsafeRunnerInput("Artifact metadata and content do not match.")
+        content_names = {name for name, _ in request.artifact_contents}
+        if content_names != set(request.artifact_names):
+            raise UnsafeRunnerInput("Artifact metadata and content do not match.")
+        if any(
+            not content or len(content) > 1 * 1024 * 1024
+            for _, content in request.artifact_contents
+        ):
+            raise UnsafeRunnerInput("Artifact content exceeds the configured limit.")
+        if any(b"\x00" in content for _, content in request.artifact_contents):
+            raise UnsafeRunnerInput("Artifact content is not valid text.")
 
 
 class IsolationBackend:
@@ -135,6 +161,12 @@ class SecureVerificationRunner:
         validate_request(request)
         result = self.backend.run(request)
         validate_result(result)
+        expected_patch_hash, expected_test_hash = verification_hashes(request)
+        if result.outcome != "runner_unavailable" and (
+            result.patch_sha256 != expected_patch_hash
+            or result.test_sha256 != expected_test_hash
+        ):
+            raise RunnerUnavailable("The runner returned mismatched provenance.")
         return result
 
 

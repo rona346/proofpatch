@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from app.investigations.repository import InvestigationRepository
 from app.verification.runner import (
     DockerCapabilityProbe,
     EphemeralWorkspace,
+    IsolationBackend,
     RunnerUnavailable,
     SecureVerificationRunner,
     UnsafeRunnerInput,
@@ -36,7 +38,7 @@ def test_default_runner_fails_closed_without_execution() -> None:
 
 
 def test_mocked_isolation_timeout_is_not_verified() -> None:
-    class TimedOutBackend:
+    class TimedOutBackend(IsolationBackend):
         version = "mock-isolated"
 
         def run(self, _: VerificationRequest) -> VerificationResult:
@@ -48,6 +50,8 @@ def test_mocked_isolation_timeout_is_not_verified() -> None:
                 self.version,
                 "start",
                 "finish",
+                hashlib.sha256(request().unified_diff.encode()).hexdigest(),
+                hashlib.sha256(request().test_code.encode()).hexdigest(),
             )
 
     result = SecureVerificationRunner(TimedOutBackend()).run(request())
@@ -125,6 +129,10 @@ def test_verification_metadata_persists_safe_unavailable_result(tmp_path) -> Non
         "unavailable",
         "start",
         "finish",
+        "diff",
+        "def test_x(): pass",
+        hashlib.sha256(b"diff").hexdigest(),
+        hashlib.sha256(b"def test_x(): pass").hexdigest(),
     )
     detail = repository.get("inv-1")
     assert run.status == "not_verified"

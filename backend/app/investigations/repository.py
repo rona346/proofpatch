@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -62,6 +63,10 @@ class VerificationRun:
     runner_version: str
     started_at: str
     finished_at: str
+    patch_snapshot: str | None = None
+    test_snapshot: str | None = None
+    patch_sha256: str | None = None
+    test_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -213,7 +218,8 @@ class InvestigationRepository:
             run_rows = connection.execute(
                 """
                 SELECT id, patch_proposal_id, test_proposal_id, status, outcome, exit_code,
-                       output_summary, runner_version, started_at, finished_at
+                       output_summary, runner_version, started_at, finished_at,
+                       patch_snapshot, test_snapshot, patch_sha256, test_sha256
                 FROM verification_runs WHERE investigation_id = ? ORDER BY id ASC
                 """,
                 (investigation_id,),
@@ -426,8 +432,26 @@ class InvestigationRepository:
         runner_version: str,
         started_at: str,
         finished_at: str,
+        patch_snapshot: str | None = None,
+        test_snapshot: str | None = None,
+        patch_sha256: str | None = None,
+        test_sha256: str | None = None,
     ) -> VerificationRun:
         """Persist only bounded, secret-free runner metadata."""
+
+        if (
+            patch_snapshot is None
+            or test_snapshot is None
+            or patch_sha256 is None
+            or test_sha256 is None
+        ):
+            raise ValueError("Verification provenance is incomplete.")
+        if len(patch_snapshot) > 12_000 or len(test_snapshot) > 8_000:
+            raise ValueError("Verification provenance is oversized.")
+        if hashlib.sha256(patch_snapshot.encode("utf-8")).hexdigest() != patch_sha256:
+            raise ValueError("Patch provenance hash does not match its snapshot.")
+        if hashlib.sha256(test_snapshot.encode("utf-8")).hexdigest() != test_sha256:
+            raise ValueError("Test provenance hash does not match its snapshot.")
 
         with self._connect() as connection:
             connection.execute("BEGIN")
@@ -435,9 +459,10 @@ class InvestigationRepository:
                 """
                 INSERT INTO verification_runs (
                     investigation_id, patch_proposal_id, test_proposal_id, status, outcome,
-                    exit_code, output_summary, runner_version, started_at, finished_at
+                    exit_code, output_summary, runner_version, started_at, finished_at,
+                    patch_snapshot, test_snapshot, patch_sha256, test_sha256
                 )
-                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 WHERE EXISTS (
                     SELECT 1 FROM regression_test_proposals
                     WHERE id = ? AND investigation_id = ? AND patch_proposal_id = ?
@@ -454,6 +479,10 @@ class InvestigationRepository:
                     runner_version[:120],
                     started_at,
                     finished_at,
+                    patch_snapshot,
+                    test_snapshot,
+                    patch_sha256,
+                    test_sha256,
                     test_proposal_id,
                     investigation_id,
                     patch_proposal_id,

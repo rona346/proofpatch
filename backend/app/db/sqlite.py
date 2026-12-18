@@ -5,6 +5,86 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+SCHEMA_VERSION = 8
+
+
+def _has_investigation_scoped_evidence_key(connection: sqlite3.Connection) -> bool:
+    columns = connection.execute("PRAGMA table_info(evidence_items)").fetchall()
+    primary_key = [(row[1], row[5]) for row in columns if row[5]]
+    return primary_key == [("investigation_id", 1), ("id", 2)]
+
+
+def _migrate_evidence_primary_key(connection: sqlite3.Connection) -> None:
+    """Rebuild legacy evidence storage with investigation-scoped identity atomically."""
+
+    if _has_investigation_scoped_evidence_key(connection):
+        return
+    connection.execute("BEGIN")
+    connection.execute("DROP INDEX IF EXISTS idx_evidence_investigation")
+    connection.execute("ALTER TABLE evidence_items RENAME TO evidence_items_legacy")
+    connection.execute(
+        """
+        CREATE TABLE evidence_items (
+            investigation_id TEXT NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+            id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            source_artifact_id TEXT REFERENCES artifacts(id) ON DELETE SET NULL,
+            file_reference TEXT,
+            start_line INTEGER,
+            end_line INTEGER,
+            content TEXT NOT NULL,
+            extraction_method TEXT NOT NULL,
+            occurrence_count INTEGER NOT NULL CHECK (occurrence_count >= 1),
+            PRIMARY KEY (investigation_id, id)
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO evidence_items (
+            investigation_id, id, type, source_artifact_id, file_reference,
+            start_line, end_line, content, extraction_method, occurrence_count
+        )
+        SELECT investigation_id, id, type, source_artifact_id, file_reference,
+               start_line, end_line, content, extraction_method, occurrence_count
+        FROM evidence_items_legacy
+        """
+    )
+    connection.execute("DROP TABLE evidence_items_legacy")
+    connection.execute(
+        "CREATE INDEX idx_evidence_investigation ON evidence_items(investigation_id)"
+    )
+
+
+def _stored_schema_version(connection: sqlite3.Connection) -> int:
+    row = connection.execute(
+        "SELECT value FROM schema_metadata WHERE key = ?", ("schema_version",)
+    ).fetchone()
+    if row is None:
+        return 0
+    try:
+        return int(row[0])
+    except (TypeError, ValueError):
+        return 0
+
+
+def _migrate_verification_provenance(connection: sqlite3.Connection) -> None:
+    """Add nullable provenance columns while preserving historical runs."""
+
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(verification_runs)")}
+    additions = (
+        ("patch_snapshot", "TEXT"),
+        ("test_snapshot", "TEXT"),
+        ("patch_sha256", "TEXT"),
+        ("test_sha256", "TEXT"),
+    )
+    missing = [(name, kind) for name, kind in additions if name not in columns]
+    if not missing:
+        return
+    connection.execute("BEGIN")
+    for name, kind in missing:
+        connection.execute(f"ALTER TABLE verification_runs ADD COLUMN {name} {kind}")
+
 
 def initialize_database(database_path: Path) -> None:
     """Create the SQLite file and apply the small, versioned MVP schema."""
@@ -44,8 +124,8 @@ def initialize_database(database_path: Path) -> None:
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS evidence_items (
-                id TEXT PRIMARY KEY,
                 investigation_id TEXT NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+                id TEXT NOT NULL,
                 type TEXT NOT NULL,
                 source_artifact_id TEXT REFERENCES artifacts(id) ON DELETE SET NULL,
                 file_reference TEXT,
@@ -53,10 +133,17 @@ def initialize_database(database_path: Path) -> None:
                 end_line INTEGER,
                 content TEXT NOT NULL,
                 extraction_method TEXT NOT NULL,
-                occurrence_count INTEGER NOT NULL CHECK (occurrence_count >= 1)
+                occurrence_count INTEGER NOT NULL CHECK (occurrence_count >= 1),
+                PRIMARY KEY (investigation_id, id)
             )
             """
         )
+        needs_migration = (
+            _stored_schema_version(connection) < SCHEMA_VERSION
+            or not _has_investigation_scoped_evidence_key(connection)
+        )
+        if needs_migration:
+            _migrate_evidence_primary_key(connection)
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS hypotheses (
@@ -118,7 +205,11 @@ def initialize_database(database_path: Path) -> None:
                 output_summary TEXT NOT NULL,
                 runner_version TEXT NOT NULL,
                 started_at TEXT NOT NULL,
-                finished_at TEXT NOT NULL
+                finished_at TEXT NOT NULL,
+                patch_snapshot TEXT,
+                test_snapshot TEXT,
+                patch_sha256 TEXT,
+                test_sha256 TEXT
             )
             """
         )
@@ -142,10 +233,20 @@ def initialize_database(database_path: Path) -> None:
             "CREATE INDEX IF NOT EXISTS idx_verification_runs_investigation "
             "ON verification_runs(investigation_id, id)"
         )
+        provenance_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(verification_runs)")
+        }
+        if _stored_schema_version(connection) < SCHEMA_VERSION or not {
+            "patch_snapshot",
+            "test_snapshot",
+            "patch_sha256",
+            "test_sha256",
+        }.issubset(provenance_columns):
+            _migrate_verification_provenance(connection)
         connection.execute(
             """
             INSERT INTO schema_metadata (key, value) VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             """,
-            ("schema_version", "6"),
+            ("schema_version", str(SCHEMA_VERSION)),
         )

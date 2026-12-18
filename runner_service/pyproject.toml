@@ -1,0 +1,17 @@
+[project]
+name = "proofpatch-e2b-runner-proof"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "e2b==2.68.0",
+    "fastapi==0.115.6",
+    "pytest==8.4.2",
+    "uvicorn==0.34.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
