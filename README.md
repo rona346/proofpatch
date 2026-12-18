@@ -80,4 +80,10 @@ backend/    FastAPI application, SQLite initialization, health endpoint
 
 ## Safety boundary
 
-The application must not execute uploaded source files on the host. Verification functionality will be introduced later behind a fail-closed isolated runner. A passing test will be the only basis for a “Verified fix” status.
+Remote verification remains fail-closed unless PROOFPATCH_RUNNER_URL,
+PROOFPATCH_RUNNER_API_KEY, and PROOFPATCH_RUNNER_TIMEOUT_SECONDS are configured.
+FastAPI sends only the selected artifact bytes, validated diff, and linked test
+proposal to that endpoint; it never executes them locally. Missing or invalid
+runner configuration persists runner_unavailable.
+
+The application must not execute uploaded source files on the host. Verification stays behind the fail-closed isolated runner boundary. A passing test will be the only basis for a “Verified fix” status.
