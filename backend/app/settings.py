@@ -39,6 +39,7 @@ class Settings:
     runner_api_key: str | None
     runner_timeout_seconds: float
     owner_id: str
+    owner_email: str | None
     owner_password_hash: str | None
     session_ttl_seconds: int
     auth_cookie_secure: bool
@@ -48,6 +49,20 @@ class Settings:
 
 
 _HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_OWNER_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def normalize_owner_email(value: str | None) -> str | None:
+    """Normalize the configured/login email without exposing it."""
+
+    if value is None:
+        return None
+    normalized = value.strip().casefold()
+    return normalized or None
+
+
+def _valid_owner_email(value: str | None) -> bool:
+    return value is not None and len(value) <= 254 and bool(_OWNER_EMAIL.fullmatch(value))
 
 
 def _valid_origin_host(hostname: str | None) -> bool:
@@ -117,6 +132,9 @@ def get_settings() -> Settings:
         raise ValueError("SameSite=None requires Secure cookies.")
     if environment == "production" and not cookie_secure:
         raise ValueError("Production sessions require Secure cookies.")
+    owner_email = normalize_owner_email(os.getenv("PROOFPATCH_OWNER_EMAIL"))
+    if environment == "production" and not _valid_owner_email(owner_email):
+        raise ValueError("Production authentication requires a valid owner email.")
     _validate_cors_origins(cors_origins, environment, cookie_secure)
     return Settings(
         app_name=os.getenv("PROOFPATCH_APP_NAME", "ProofPatch API"),
@@ -137,6 +155,7 @@ def get_settings() -> Settings:
         runner_api_key=os.getenv("PROOFPATCH_RUNNER_API_KEY") or None,
         runner_timeout_seconds=float(os.getenv("PROOFPATCH_RUNNER_TIMEOUT_SECONDS", "35")),
         owner_id=os.getenv("PROOFPATCH_OWNER_ID", "owner").strip() or "owner",
+        owner_email=owner_email,
         owner_password_hash=os.getenv("PROOFPATCH_OWNER_PASSWORD_HASH") or None,
         session_ttl_seconds=min(
             86_400, max(300, int(os.getenv("PROOFPATCH_SESSION_TTL_SECONDS", "28800")))

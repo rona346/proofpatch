@@ -127,6 +127,7 @@ button, input, textarea, select { font: inherit; }
 .field-help { color: var(--text-muted); font-size: 0.75rem; line-height: 1.5; }
 .text-input { border: 1px solid var(--border); border-radius: 0.75rem; background: var(--surface); color: var(--text-primary); outline: none; transition: border-color 160ms ease, box-shadow 160ms ease; }
 .text-input::placeholder { color: var(--text-muted); }
+.text-input:hover { border-color: var(--border-strong); }
 .text-input:focus { border-color: var(--teal); box-shadow: 0 0 0 3px color-mix(in srgb, var(--teal) 18%, transparent); }
 .dropzone { border: 1px dashed var(--border-strong); border-radius: 0.9rem; background: var(--surface-muted); transition: border-color 160ms ease, background-color 160ms ease; }
 .dropzone:hover, .dropzone-active { border-color: var(--teal); background: var(--teal-soft); }

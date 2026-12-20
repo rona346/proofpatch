@@ -38,6 +38,7 @@ def test_investigations_require_authentication(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("PROOFPATCH_DATABASE_URL", "")
     monkeypatch.setenv("PROOFPATCH_DATABASE_PATH", str(tmp_path / "db.sqlite3"))
     monkeypatch.setenv("PROOFPATCH_OWNER_PASSWORD_HASH", "$argon2id$placeholder")
+    monkeypatch.setenv("PROOFPATCH_OWNER_EMAIL", "owner@example.com")
     with TestClient(create_app()) as client:
         assert client.get("/api/investigations").status_code == 401
 
@@ -49,12 +50,18 @@ def test_login_session_csrf_and_logout(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("PROOFPATCH_DATABASE_URL", "")
     monkeypatch.setenv("PROOFPATCH_DATABASE_PATH", str(tmp_path / "db.sqlite3"))
     monkeypatch.setenv("PROOFPATCH_OWNER_PASSWORD_HASH", "$argon2id$placeholder")
+    monkeypatch.setenv("PROOFPATCH_OWNER_EMAIL", "owner@example.com")
     with TestClient(create_app(), base_url="https://client.example") as client:
-        assert client.post("/api/auth/login", json={"password": "correct"}).status_code == 403
-        denied = client.post("/api/auth/login", json={"password": "correct"}, headers={"Origin": "https://evil.example"})
+        login_payload = {"email": "owner@example.com", "password": "correct"}
+        assert client.post("/api/auth/login", json=login_payload).status_code == 403
+        denied = client.post(
+            "/api/auth/login", json=login_payload, headers={"Origin": "https://evil.example"}
+        )
         assert denied.status_code == 403
         logged_in = client.post(
-            "/api/auth/login", json={"password": "correct"}, headers={"Origin": "https://client.example"}
+            "/api/auth/login",
+            json=login_payload,
+            headers={"Origin": "https://client.example"},
         )
         assert logged_in.status_code == 200
         assert logged_in.headers["cache-control"] == "no-store"
@@ -74,6 +81,7 @@ def _configure_production(monkeypatch, database_path, *, samesite: str = "lax") 
     monkeypatch.setenv("PROOFPATCH_DATABASE_URL", "")
     monkeypatch.setenv("PROOFPATCH_DATABASE_PATH", str(database_path))
     monkeypatch.setenv("PROOFPATCH_OWNER_PASSWORD_HASH", "$argon2id$placeholder")
+    monkeypatch.setenv("PROOFPATCH_OWNER_EMAIL", "owner@example.com")
     monkeypatch.setenv("PROOFPATCH_AUTH_COOKIE_SECURE", "true")
     monkeypatch.setenv("PROOFPATCH_AUTH_COOKIE_SAMESITE", samesite)
 
@@ -84,7 +92,7 @@ def test_expired_session_is_deleted_before_authentication_rejection(tmp_path, mo
     _configure_production(monkeypatch, database)
     with TestClient(create_app(), base_url="https://client.example") as client:
         logged_in = client.post(
-            "/api/auth/login", json={"password": "correct"},
+            "/api/auth/login", json={"email": "owner@example.com", "password": "correct"},
             headers={"Origin": "https://client.example"},
         )
         assert logged_in.status_code == 200
@@ -110,13 +118,13 @@ def test_login_rotates_session_and_invalidates_old_token(tmp_path, monkeypatch) 
     _configure_production(monkeypatch, database)
     with TestClient(create_app(), base_url="https://client.example") as client:
         first = client.post(
-            "/api/auth/login", json={"password": "correct"},
+            "/api/auth/login", json={"email": "OWNER@EXAMPLE.COM", "password": "correct"},
             headers={"Origin": "https://client.example"},
         )
         old_token = client.cookies.get("proofpatch_session")
         old_csrf = first.json()["csrf_token"]
         second = client.post(
-            "/api/auth/login", json={"password": "correct"},
+            "/api/auth/login", json={"email": "owner@example.com", "password": "correct"},
             headers={"Origin": "https://client.example"},
         )
         new_token = client.cookies.get("proofpatch_session")
@@ -137,7 +145,7 @@ def test_production_session_cookie_security_attributes(tmp_path, monkeypatch) ->
     monkeypatch.setenv("PROOFPATCH_SESSION_TTL_SECONDS", "3600")
     with TestClient(create_app(), base_url="https://client.example") as client:
         response = client.post(
-            "/api/auth/login", json={"password": "correct"},
+            "/api/auth/login", json={"email": "owner@example.com", "password": "correct"},
             headers={"Origin": "https://client.example"},
         )
     cookies = response.headers.get_list("set-cookie")
@@ -168,6 +176,7 @@ def test_production_cors_rejects_malformed_or_non_https_origins(monkeypatch, ori
     monkeypatch.setenv("PROOFPATCH_ENV", "production")
     monkeypatch.setenv("PROOFPATCH_CORS_ORIGINS", origin)
     monkeypatch.setenv("PROOFPATCH_AUTH_COOKIE_SECURE", "true")
+    monkeypatch.setenv("PROOFPATCH_OWNER_EMAIL", "owner@example.com")
     with pytest.raises(ValueError):
         get_settings()
 
@@ -176,6 +185,7 @@ def test_production_cors_accepts_exact_https_origin(monkeypatch) -> None:
     monkeypatch.setenv("PROOFPATCH_ENV", "production")
     monkeypatch.setenv("PROOFPATCH_CORS_ORIGINS", "https://client.example:8443")
     monkeypatch.setenv("PROOFPATCH_AUTH_COOKIE_SECURE", "true")
+    monkeypatch.setenv("PROOFPATCH_OWNER_EMAIL", "owner@example.com")
     settings = get_settings()
     assert settings.cors_origins == ("https://client.example:8443",)
 
@@ -188,6 +198,34 @@ def test_development_cors_preserves_loopback_http_origins(monkeypatch) -> None:
     monkeypatch.setenv("PROOFPATCH_AUTH_COOKIE_SECURE", "false")
     settings = get_settings()
     assert settings.cors_origins == ("http://localhost:5173", "http://127.0.0.1:5173")
+
+
+def test_login_rejects_wrong_email_and_password(tmp_path, monkeypatch) -> None:
+    _fake_argon(monkeypatch)
+    _configure_production(monkeypatch, tmp_path / "credentials.sqlite3")
+    with TestClient(create_app(), base_url="https://client.example") as client:
+        wrong_email = client.post(
+            "/api/auth/login", json={"email": "other@example.com", "password": "correct"},
+            headers={"Origin": "https://client.example"},
+        )
+        wrong_password = client.post(
+            "/api/auth/login", json={"email": "owner@example.com", "password": "wrong"},
+            headers={"Origin": "https://client.example"},
+        )
+    assert wrong_email.status_code == 401
+    assert wrong_password.status_code == 401
+
+
+def test_production_owner_email_is_required_and_normalized(monkeypatch) -> None:
+    monkeypatch.setenv("PROOFPATCH_ENV", "production")
+    monkeypatch.setenv("PROOFPATCH_CORS_ORIGINS", "https://client.example")
+    monkeypatch.setenv("PROOFPATCH_AUTH_COOKIE_SECURE", "true")
+    monkeypatch.delenv("PROOFPATCH_OWNER_EMAIL", raising=False)
+    with pytest.raises(ValueError, match="owner email"):
+        get_settings()
+
+    monkeypatch.setenv("PROOFPATCH_OWNER_EMAIL", "  Owner@Example.COM ")
+    assert get_settings().owner_email == "owner@example.com"
 
 
 def test_custom_owner_mutations_and_restart_preserve_assignment(tmp_path) -> None:

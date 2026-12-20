@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException, Request, Response
 
 from app.investigations.repository import InvestigationRepository
+from app.settings import normalize_owner_email
 
 SESSION_COOKIE = "proofpatch_session"
 CSRF_HEADER = "X-CSRF-Token"
@@ -110,11 +111,13 @@ def _clear_login_attempts(settings, subject: str) -> None:
 
 
 def login(
-    settings, password: str, response: Response, existing_token: str | None = None
+    settings, email: str, password: str, response: Response, existing_token: str | None = None
 ) -> AuthSession:
     """Verify the configured Argon2id hash and issue a fresh opaque session."""
 
-    if not settings.owner_password_hash:
+    submitted_email = normalize_owner_email(email)
+    configured_email = settings.owner_email
+    if not configured_email or not settings.owner_password_hash:
         raise HTTPException(status_code=503, detail="Authentication is not configured.")
     if not settings.owner_password_hash.startswith("$argon2id$"):
         raise HTTPException(status_code=503, detail="Authentication is misconfigured.")
@@ -126,12 +129,13 @@ def login(
     try:
         password_hasher = PasswordHasher()
         _record_login_attempt(settings, "owner")
-        valid = password_hasher.verify(settings.owner_password_hash, password)
+        valid_email = secrets.compare_digest(submitted_email or "", configured_email)
+        valid_password = password_hasher.verify(settings.owner_password_hash, password)
     except LoginRateLimited:
         raise HTTPException(status_code=429, detail="Too many login attempts.") from None
     except (VerificationError, VerifyMismatchError, InvalidHashError):
         raise HTTPException(status_code=401, detail="Invalid credentials.") from None
-    if not valid:
+    if not valid_email or not valid_password:
         raise HTTPException(status_code=401, detail="Invalid credentials.")
 
     _clear_login_attempts(settings, "owner")

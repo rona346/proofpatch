@@ -7,7 +7,7 @@ import type { Session } from "../lib/auth";
 type AuthContextValue = {
   session: Session | null;
   loading: boolean;
-  signIn: (password: string) => Promise<void>;
+  signIn: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
 };
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -24,7 +24,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const value = useMemo<AuthContextValue>(() => ({
     session,
     loading,
-    signIn: async (password) => setSession(await login(password)),
+    signIn: async (email, password) => setSession(await login(email, password)),
     signOut: async () => { await logout(); setSession(null); },
   }), [loading, session]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

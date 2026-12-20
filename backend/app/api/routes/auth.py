@@ -17,6 +17,7 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
 class LoginRequest(BaseModel):
+    email: str = Field(min_length=1, max_length=320)
     password: str = Field(min_length=1, max_length=512)
 
 
@@ -32,7 +33,11 @@ def login_endpoint(payload: LoginRequest, request: Request, response: Response) 
     settings = get_settings()
     require_origin(settings, request)
     session = login(
-        settings, payload.password, response, request.cookies.get("proofpatch_session")
+        settings,
+        payload.email,
+        payload.password,
+        response,
+        request.cookies.get("proofpatch_session"),
     )
     return SessionResponse(
         owner_id=session.owner_id,

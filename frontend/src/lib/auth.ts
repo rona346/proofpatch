@@ -44,8 +44,8 @@ export async function getSession(): Promise<Session> {
   return session;
 }
 
-export async function login(password: string): Promise<Session> {
-  const session = await apiPost<Session>("/api/auth/login", { password });
+export async function login(email: string, password: string): Promise<Session> {
+  const session = await apiPost<Session>("/api/auth/login", { email, password });
   csrfToken = session.csrf_token;
   return session;
 }
