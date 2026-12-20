@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Link, NavLink } from "react-router-dom";
 
 import { useTheme } from "../theme/ThemeProvider";
+import { useAuth } from "../auth/AuthProvider";
 
 type AppShellProps = {
   children: ReactNode;
@@ -15,6 +16,7 @@ const navigation = [
 
 export function AppShell({ children }: AppShellProps) {
   const { theme, toggleTheme } = useTheme();
+  const { signOut } = useAuth();
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
 
   return (
@@ -59,6 +61,9 @@ export function AppShell({ children }: AppShellProps) {
           >
             <span aria-hidden="true">{theme === "light" ? "◐" : "☼"}</span>
             {theme === "light" ? "Dark mode" : "Light mode"}
+          </button>
+          <button className="theme-toggle mt-3 w-full justify-center px-3 py-2.5" onClick={() => void signOut()} type="button">
+            Sign out
           </button>
 
           <p className="trust-note mt-8 border-t pt-5 text-xs leading-5">

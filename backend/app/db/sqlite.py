@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 
 SCHEMA_VERSION = 8
+AUTH_SCHEMA_VERSION = 1
 
 
 def _has_investigation_scoped_evidence_key(connection: sqlite3.Connection) -> bool:
@@ -86,7 +87,50 @@ def _migrate_verification_provenance(connection: sqlite3.Connection) -> None:
         connection.execute(f"ALTER TABLE verification_runs ADD COLUMN {name} {kind}")
 
 
-def initialize_database(database_path: Path) -> None:
+def _migrate_authentication(connection: sqlite3.Connection, owner_id: str = "owner") -> None:
+    """Add single-owner ownership and server-side auth state without touching data."""
+
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(investigations)")}
+    if "owner_id" not in columns:
+        connection.execute(
+            "ALTER TABLE investigations ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'owner'"
+        )
+    if owner_id != "owner":
+        connection.execute(
+            "UPDATE investigations SET owner_id = ? WHERE owner_id = 'owner'", (owner_id,)
+        )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            token_hash TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            csrf_token_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS auth_login_attempts (
+            subject TEXT PRIMARY KEY,
+            window_started_at TEXT NOT NULL,
+            attempt_count INTEGER NOT NULL,
+            blocked_until TEXT
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO schema_metadata (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        ("auth_schema_version", str(AUTH_SCHEMA_VERSION)),
+    )
+
+
+def initialize_database(database_path: Path, owner_id: str = "owner") -> None:
     """Create the SQLite file and apply the small, versioned MVP schema."""
 
     database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -243,6 +287,26 @@ def initialize_database(database_path: Path) -> None:
             "test_sha256",
         }.issubset(provenance_columns):
             _migrate_verification_provenance(connection)
+        auth_tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        investigation_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(investigations)")
+        }
+        auth_version = connection.execute(
+            "SELECT value FROM schema_metadata WHERE key = ?", ("auth_schema_version",)
+        ).fetchone()
+        if (
+            "owner_id" not in investigation_columns
+            or "auth_sessions" not in auth_tables
+            or "auth_login_attempts" not in auth_tables
+            or auth_version is None
+            or int(auth_version[0]) != AUTH_SCHEMA_VERSION
+        ):
+            _migrate_authentication(connection, owner_id)
         connection.execute(
             """
             INSERT INTO schema_metadata (key, value) VALUES (?, ?)

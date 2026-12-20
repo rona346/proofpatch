@@ -10,8 +10,9 @@ from app.artifacts.intake import StoredArtifact
 from app.db.sqlite import initialize_database
 from app.evidence.extractor import EvidenceRecord
 from app.investigations.repository import InvestigationRepository
-from app.main import create_app
 from fastapi.testclient import TestClient
+
+from conftest import create_test_app
 
 
 def stored_artifact(identifier: str = "artifact-1") -> StoredArtifact:
@@ -46,12 +47,14 @@ def test_persists_across_reconnections_and_orders_newest_first(tmp_path) -> None
         [stored_artifact("artifact-old")],
         [evidence("ev-old", "artifact-old")],
         created_at="2026-12-15T09:00:00+00:00",
+        owner_id="owner",
     )
     InvestigationRepository(database_path).create(
         "investigation-new",
         [stored_artifact("artifact-new")],
         [evidence("ev-new", "artifact-new")],
         created_at="2026-12-15T10:00:00+00:00",
+        owner_id="owner",
     )
 
     reconnected_repository = InvestigationRepository(database_path)
@@ -75,6 +78,7 @@ def test_transaction_rolls_back_when_evidence_insert_fails(tmp_path) -> None:
             "rollback-case",
             [stored_artifact()],
             [evidence("duplicate"), evidence("duplicate")],
+            owner_id="owner",
         )
 
     assert repository.get("rollback-case") is None
@@ -88,8 +92,12 @@ def test_identical_evidence_ids_are_scoped_to_different_investigations(tmp_path)
     first_evidence = evidence("same-evidence", None)
     second_evidence = evidence("same-evidence", None)
 
-    repository.create("investigation-one", [stored_artifact("artifact-one")], [first_evidence])
-    repository.create("investigation-two", [stored_artifact("artifact-two")], [second_evidence])
+    repository.create(
+        "investigation-one", [stored_artifact("artifact-one")], [first_evidence], owner_id="owner"
+    )
+    repository.create(
+        "investigation-two", [stored_artifact("artifact-two")], [second_evidence], owner_id="owner"
+    )
 
     first = repository.get("investigation-one")
     second = repository.get("investigation-two")
@@ -152,7 +160,7 @@ def test_history_detail_and_unknown_id_endpoints(tmp_path, monkeypatch) -> None:
     rmtree(artifact_root, ignore_errors=True)
     monkeypatch.setenv("PROOFPATCH_ARTIFACTS_PATH", str(artifact_root))
     try:
-        with TestClient(create_app()) as client:
+        with TestClient(create_test_app()) as client:
             created = client.post(
                 "/api/investigations",
                 data={"error_log": "ValueError: persisted sample"},
@@ -181,10 +189,13 @@ def test_verification_provenance_hashes_and_snapshots_are_persisted(tmp_path) ->
     database_path = tmp_path / "proofpatch.sqlite3"
     initialize_database(database_path)
     repository = InvestigationRepository(database_path)
-    repository.create("inv", [stored_artifact()], [evidence()])
-    hypothesis = repository.replace_hypotheses("inv", [("claim", "reason", ["ev-1"], "low")])[0]
+    repository.create("inv", [stored_artifact()], [evidence()], owner_id="owner")
+    hypothesis = repository.replace_hypotheses(
+        "inv", [("claim", "reason", ["ev-1"], "low")], owner_id="owner"
+    )[0]
     patch = repository.add_proposal(
-        "inv", hypothesis.id, "artifact-1", ["ev-1"], 1, 1, "reason", "--- diff\n"
+        "inv", hypothesis.id, "artifact-1", ["ev-1"], 1, 1, "reason", "--- diff\n",
+        owner_id="owner",
     )
     test = repository.add_test_proposal(
         "inv",
@@ -195,6 +206,7 @@ def test_verification_provenance_hashes_and_snapshots_are_persisted(tmp_path) ->
         "expected",
         "pytest",
         "def test_x(): pass\n",
+        owner_id="owner",
     )
     patch_snapshot = "--- diff\n"
     test_snapshot = "def test_x(): pass\n"
@@ -212,6 +224,7 @@ def test_verification_provenance_hashes_and_snapshots_are_persisted(tmp_path) ->
         patch_snapshot, test_snapshot,
         hashlib.sha256(patch_snapshot.encode()).hexdigest(),
         hashlib.sha256(test_snapshot.encode()).hexdigest(),
+        owner_id="owner",
     )
     assert run.patch_sha256 == hashlib.sha256(patch_snapshot.encode()).hexdigest()
     detail = repository.get("inv")
@@ -223,13 +236,17 @@ def test_verification_provenance_mismatch_is_rejected(tmp_path) -> None:
     database_path = tmp_path / "proofpatch.sqlite3"
     initialize_database(database_path)
     repository = InvestigationRepository(database_path)
-    repository.create("inv", [stored_artifact()], [evidence()])
-    hypothesis = repository.replace_hypotheses("inv", [("claim", "reason", ["ev-1"], "low")])[0]
+    repository.create("inv", [stored_artifact()], [evidence()], owner_id="owner")
+    hypothesis = repository.replace_hypotheses(
+        "inv", [("claim", "reason", ["ev-1"], "low")], owner_id="owner"
+    )[0]
     patch = repository.add_proposal(
-        "inv", hypothesis.id, "artifact-1", ["ev-1"], 1, 1, "reason", "diff"
+        "inv", hypothesis.id, "artifact-1", ["ev-1"], 1, 1, "reason", "diff",
+        owner_id="owner",
     )
     test = repository.add_test_proposal(
-        "inv", patch.id, hypothesis.id, ["ev-1"], "purpose", "expected", "pytest", "test code"
+        "inv", patch.id, hypothesis.id, ["ev-1"], "purpose", "expected", "pytest", "test code",
+        owner_id="owner",
     )
     with pytest.raises(ValueError, match="hash"):
         repository.add_verification_run(
@@ -244,6 +261,7 @@ def test_verification_provenance_mismatch_is_rejected(tmp_path) -> None:
             "start",
             "finish",
             "patch", "test", "0" * 64, hashlib.sha256(b"test").hexdigest(),
+            owner_id="owner",
         )
 
 
@@ -251,18 +269,23 @@ def test_provenance_migration_preserves_historical_rows_without_hashes(tmp_path)
     database_path = tmp_path / "proofpatch.sqlite3"
     initialize_database(database_path)
     repository = InvestigationRepository(database_path)
-    repository.create("inv", [stored_artifact()], [evidence()])
-    hypothesis = repository.replace_hypotheses("inv", [("claim", "reason", ["ev-1"], "low")])[0]
+    repository.create("inv", [stored_artifact()], [evidence()], owner_id="owner")
+    hypothesis = repository.replace_hypotheses(
+        "inv", [("claim", "reason", ["ev-1"], "low")], owner_id="owner"
+    )[0]
     patch = repository.add_proposal(
-        "inv", hypothesis.id, "artifact-1", ["ev-1"], 1, 1, "reason", "diff"
+        "inv", hypothesis.id, "artifact-1", ["ev-1"], 1, 1, "reason", "diff",
+        owner_id="owner",
     )
     test = repository.add_test_proposal(
-        "inv", patch.id, hypothesis.id, ["ev-1"], "purpose", "expected", "pytest", "test code"
+        "inv", patch.id, hypothesis.id, ["ev-1"], "purpose", "expected", "pytest", "test code",
+        owner_id="owner",
     )
     repository.add_verification_run(
         "inv", patch.id, test.id, "not_verified", "runner_unavailable", None,
         "unavailable", "unavailable", "start", "finish", "diff", "test",
         hashlib.sha256(b"diff").hexdigest(), hashlib.sha256(b"test").hexdigest(),
+        owner_id="owner",
     )
     with sqlite3.connect(database_path) as connection:
         connection.execute("DROP INDEX idx_verification_runs_investigation")

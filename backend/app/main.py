@@ -9,10 +9,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.routes.auth import router as auth_router
 from app.api.routes.health import router as health_router
 from app.api.routes.investigations import router as investigations_router
 from app.artifacts.intake import MAX_TOTAL_INPUT_BYTES, IntakeValidationError
-from app.db.sqlite import initialize_database
+from app.db.postgres import initialize_database as initialize_postgres_database
+from app.db.sqlite import initialize_database as initialize_sqlite_database
 from app.settings import get_settings
 
 
@@ -21,7 +23,10 @@ async def lifespan(_: FastAPI):
     """Initialize local application storage on startup."""
 
     settings = get_settings()
-    initialize_database(settings.database_path)
+    if settings.database_url:
+        initialize_postgres_database(settings.database_url, settings.owner_id)
+    else:
+        initialize_sqlite_database(settings.database_path, settings.owner_id)
     yield
 
 
@@ -33,9 +38,9 @@ def create_app() -> FastAPI:
     application.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.cors_origins),
-        allow_credentials=False,
-        allow_methods=["POST", "GET"],
-        allow_headers=["Content-Type"],
+        allow_credentials=True,
+        allow_methods=["POST", "GET", "OPTIONS"],
+        allow_headers=["Content-Type", "X-CSRF-Token"],
     )
 
     @application.middleware("http")
@@ -60,7 +65,10 @@ def create_app() -> FastAPI:
                             "message": "The Content-Length header is invalid.",
                         },
                     )
-        return await call_next(request)
+        response = await call_next(request)
+        if request.url.path.startswith(("/api/auth", "/api/investigations")):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     @application.exception_handler(IntakeValidationError)
     async def handle_intake_validation_error(
@@ -86,6 +94,7 @@ def create_app() -> FastAPI:
         )
 
     application.include_router(health_router)
+    application.include_router(auth_router)
     application.include_router(investigations_router)
     return application
 

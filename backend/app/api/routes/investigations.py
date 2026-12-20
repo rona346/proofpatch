@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 
 from app.ai.openrouter import OpenRouterError
@@ -13,17 +13,19 @@ from app.artifacts.intake import (
     IntakeValidationError,
     PrivateArtifactStore,
     StoredArtifact,
+    create_artifact_store,
     validate_intake,
 )
+from app.auth.service import AuthSession, require_authenticated, require_state_change
 from app.evidence.extractor import EvidenceRecord, SourceArtifact, extract_evidence
 from app.investigations.repository import (
     Hypothesis,
     InvestigationDetail,
-    InvestigationRepository,
     InvestigationSummary,
     PatchProposal,
     RegressionTestProposal,
     VerificationRun,
+    create_repository,
 )
 from app.proposals.service import ProposalValidationError, create_patch_proposal_service
 from app.proposals.test_service import (
@@ -40,6 +42,9 @@ from app.verification.runner import (
     unavailable_result,
     verification_hashes,
 )
+
+# Retain this module symbol for existing test seams and local tooling.
+_FILESYSTEM_ARTIFACT_STORE = PrivateArtifactStore
 
 router = APIRouter(prefix="/api/investigations", tags=["investigations"])
 
@@ -215,20 +220,33 @@ class InvestigationDetailResponse(InvestigationSummaryResponse):
 async def create_investigation_intake(
     error_log: Annotated[str, Form(...)],
     source_files: Annotated[list[UploadFile], File(...)],
+    session: AuthSession = Depends(require_state_change),
 ) -> IntakeResponse:
     """Validate and privately store untrusted text input without executing it."""
 
     validated_log, artifacts = await validate_intake(error_log, source_files)
     settings = get_settings()
-    intake_id, stored_artifacts = PrivateArtifactStore(settings.artifacts_path).store(artifacts)
-    evidence = extract_evidence(
-        validated_log,
-        [
-            SourceArtifact(id=stored.id, name=stored.name, text=validated.text)
-            for stored, validated in zip(stored_artifacts, artifacts, strict=True)
-        ],
-    )
-    InvestigationRepository(settings.database_path).create(intake_id, stored_artifacts, evidence)
+    artifact_store = create_artifact_store(settings)
+    intake_id, stored_artifacts = artifact_store.store(artifacts)
+    try:
+        evidence = extract_evidence(
+            validated_log,
+            [
+                SourceArtifact(id=stored.id, name=stored.name, text=validated.text)
+                for stored, validated in zip(stored_artifacts, artifacts, strict=True)
+            ],
+        )
+        owner_id = session.owner_id if isinstance(session, AuthSession) else settings.owner_id
+        create_repository(settings).create(intake_id, stored_artifacts, evidence, owner_id=owner_id)
+    except Exception:
+        try:
+            artifact_store.delete(intake_id, stored_artifacts)
+        except IntakeValidationError as cleanup_error:
+            raise HTTPException(
+                status_code=cleanup_error.status_code,
+                detail="Artifact cleanup failed.",
+            ) from cleanup_error
+        raise
     return IntakeResponse(
         intake_id=intake_id,
         status="received",
@@ -238,18 +256,24 @@ async def create_investigation_intake(
 
 
 @router.get("", response_model=list[InvestigationSummaryResponse])
-def list_investigations() -> list[InvestigationSummaryResponse]:
+def list_investigations(
+    session: AuthSession = Depends(require_authenticated),
+) -> list[InvestigationSummaryResponse]:
     """List persisted investigation metadata, newest first."""
 
-    summaries = InvestigationRepository(get_settings().database_path).list()
+    settings = get_settings()
+    summaries = create_repository(settings).list(session.owner_id)
     return [InvestigationSummaryResponse.from_summary(summary) for summary in summaries]
 
 
 @router.get("/{investigation_id}", response_model=InvestigationDetailResponse)
-def get_investigation(investigation_id: str) -> InvestigationDetailResponse:
+def get_investigation(
+    investigation_id: str, session: AuthSession = Depends(require_authenticated)
+) -> InvestigationDetailResponse:
     """Return one persisted intake and its observed evidence, or a safe 404."""
 
-    detail = InvestigationRepository(get_settings().database_path).get(investigation_id)
+    settings = get_settings()
+    detail = create_repository(settings).get(investigation_id, session.owner_id)
     if detail is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Investigation not found."
@@ -258,12 +282,14 @@ def get_investigation(investigation_id: str) -> InvestigationDetailResponse:
 
 
 @router.post("/{investigation_id}/analyze", response_model=list[HypothesisResponse])
-def analyze_investigation(investigation_id: str) -> list[HypothesisResponse]:
+def analyze_investigation(
+    investigation_id: str, session: AuthSession = Depends(require_state_change)
+) -> list[HypothesisResponse]:
     """Generate and persist unverified hypotheses from persisted observed evidence only."""
 
     settings = get_settings()
-    repository = InvestigationRepository(settings.database_path)
-    detail = repository.get(investigation_id)
+    repository = create_repository(settings)
+    detail = repository.get(investigation_id, session.owner_id)
     if detail is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Investigation not found."
@@ -276,6 +302,7 @@ def analyze_investigation(investigation_id: str) -> list[HypothesisResponse]:
                 (item.claim, item.rationale, item.evidence_ids, item.confidence)
                 for item in generated
             ],
+            owner_id=session.owner_id,
         )
     except (AnalysisValidationError, OpenRouterError) as error:
         raise HTTPException(status_code=error.status_code, detail=error.message) from error
@@ -288,13 +315,16 @@ def analyze_investigation(investigation_id: str) -> list[HypothesisResponse]:
     status_code=status.HTTP_201_CREATED,
 )
 def create_patch_proposal(
-    investigation_id: str, hypothesis_id: int, request: PatchProposalRequest
+    investigation_id: str,
+    hypothesis_id: int,
+    request: PatchProposalRequest,
+    session: AuthSession = Depends(require_state_change),
 ) -> PatchProposalResponse:
     """Generate, validate, and persist an unverified diff without changing source artifacts."""
 
     settings = get_settings()
-    repository = InvestigationRepository(settings.database_path)
-    detail = repository.get(investigation_id)
+    repository = create_repository(settings)
+    detail = repository.get(investigation_id, session.owner_id)
     if detail is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Investigation not found."
@@ -315,9 +345,7 @@ def create_patch_proposal(
             detail="The selected artifact is not supported by this hypothesis's observed evidence.",
         )
     try:
-        source_text = PrivateArtifactStore(settings.artifacts_path).read_text(
-            investigation_id, artifact
-        )
+        source_text = create_artifact_store(settings).read_text(investigation_id, artifact)
         proposal = create_patch_proposal_service(settings).propose(
             hypothesis, artifact, relevant_evidence, source_text
         )
@@ -330,6 +358,7 @@ def create_patch_proposal(
             proposal.end_line,
             proposal.rationale,
             proposal.unified_diff,
+            owner_id=session.owner_id,
         )
     except (ProposalValidationError, OpenRouterError, IntakeValidationError) as error:
         raise HTTPException(status_code=error.status_code, detail=error.message) from error
@@ -342,13 +371,15 @@ def create_patch_proposal(
     status_code=status.HTTP_201_CREATED,
 )
 def create_regression_test_proposal(
-    investigation_id: str, proposal_id: int
+    investigation_id: str,
+    proposal_id: int,
+    session: AuthSession = Depends(require_state_change),
 ) -> RegressionTestProposalResponse:
     """Generate and persist a review-only test proposal; it is never executed here."""
 
     settings = get_settings()
-    repository = InvestigationRepository(settings.database_path)
-    detail = repository.get(investigation_id)
+    repository = create_repository(settings)
+    detail = repository.get(investigation_id, session.owner_id)
     if detail is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Investigation not found."
@@ -375,6 +406,7 @@ def create_regression_test_proposal(
             generated.expected_behavior,
             generated.framework,
             generated.test_code,
+            owner_id=session.owner_id,
         )
     except (RegressionTestValidationError, OpenRouterError) as error:
         raise HTTPException(status_code=error.status_code, detail=error.message) from error
@@ -386,13 +418,16 @@ def create_regression_test_proposal(
     response_model=VerificationRunResponse,
 )
 def verify_proposal(
-    investigation_id: str, proposal_id: int, request: VerifyProposalRequest
+    investigation_id: str,
+    proposal_id: int,
+    request: VerifyProposalRequest,
+    session: AuthSession = Depends(require_state_change),
 ) -> VerificationRunResponse:
     """Attempt verification through isolation only; never fall back to host execution."""
 
     settings = get_settings()
-    repository = InvestigationRepository(settings.database_path)
-    detail = repository.get(investigation_id)
+    repository = create_repository(settings)
+    detail = repository.get(investigation_id, session.owner_id)
     if detail is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Investigation not found."
@@ -422,9 +457,7 @@ def verify_proposal(
             detail="The patch artifact is unavailable.",
         )
     try:
-        source_text = PrivateArtifactStore(settings.artifacts_path).read_text(
-            investigation_id, artifact
-        )
+        source_text = create_artifact_store(settings).read_text(investigation_id, artifact)
     except IntakeValidationError as error:
         raise HTTPException(status_code=error.status_code, detail=error.message) from error
     verification_request = VerificationRequest(
@@ -466,5 +499,6 @@ def verify_proposal(
         verification_request.test_code,
         patch_sha256,
         test_sha256,
+        owner_id=session.owner_id,
     )
     return VerificationRunResponse.from_run(stored)

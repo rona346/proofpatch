@@ -45,3 +45,12 @@ By the end of day 12, demonstrate a local Python-focused investigation from trac
 | Dependency setup becomes unbounded | Do not install dependencies from uploaded projects; use a known runner environment. |
 | Scope expands into full IDE/CI tooling | Use the explicit exclusions in the product spec as the backlog gate. |
 | Sensitive code/log exposure | Minimize model context, avoid secret logging, and document retention behavior. |
+
+## Phase 7.2 status
+
+- PostgreSQL integration verification completed on the dedicated schema-only Neon branch
+  `proofpatch-test`.
+- The production database URL was absent from the test process.
+- `test_postgres_schema_and_repository_round_trip`: passed.
+- `test_postgres_evidence_identity_is_investigation_scoped`: passed.
+- Result: 2 tests passed in 11.35 seconds.

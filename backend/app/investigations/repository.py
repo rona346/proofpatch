@@ -13,6 +13,27 @@ from app.artifacts.intake import StoredArtifact
 from app.evidence.extractor import EvidenceRecord
 
 
+class _PostgresConnection:
+    """Small compatibility wrapper for the repository's parameterized SQL."""
+
+    def __init__(self, connection) -> None:
+        self._connection = connection
+
+    def execute(self, query: str, parameters=()):
+        return self._connection.execute(query.replace("?", "%s"), parameters)
+
+    def executemany(self, query: str, parameters):
+        with self._connection.cursor() as cursor:
+            cursor.executemany(query.replace("?", "%s"), parameters)
+
+    def __enter__(self):
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._connection.__exit__(*args)
+
+
 @dataclass(frozen=True)
 class Hypothesis:
     id: int
@@ -91,14 +112,44 @@ class InvestigationDetail:
 class InvestigationRepository:
     """Repository that never reads or returns private artifact filesystem paths."""
 
-    def __init__(self, database_path: Path) -> None:
+    def __init__(self, database_path: Path | str) -> None:
         self.database_path = database_path
+        self._is_postgres = isinstance(database_path, str) and database_path.startswith(
+            ("postgres://", "postgresql://")
+        )
+
+    @staticmethod
+    def _require_owner_id(owner_id: str) -> str:
+        """Require an explicit, non-blank owner for every write operation."""
+
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise ValueError("owner_id is required for repository mutations.")
+        return owner_id
 
     def _connect(self) -> sqlite3.Connection:
+        if self._is_postgres:
+            try:
+                import psycopg
+                from psycopg.rows import dict_row
+            except ImportError as error:  # pragma: no cover - deployment dependency
+                raise RuntimeError("psycopg is required for PostgreSQL persistence.") from error
+            try:
+                connection = psycopg.connect(self.database_path, row_factory=dict_row)
+            except Exception:
+                raise RuntimeError("PostgreSQL storage is unavailable.") from None
+            return _PostgresConnection(connection)
         connection = sqlite3.connect(self.database_path)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
+
+    def _last_insert_id(self, connection, cursor, table: str) -> int | None:
+        if not self._is_postgres:
+            return cursor.lastrowid
+        row = connection.execute(
+            "SELECT currval(pg_get_serial_sequence(?, 'id')) AS id", (table,)
+        ).fetchone()
+        return int(row["id"] if isinstance(row, dict) else row[0]) if row else None
 
     def create(
         self,
@@ -107,9 +158,11 @@ class InvestigationRepository:
         evidence: list[EvidenceRecord],
         *,
         created_at: str | None = None,
+        owner_id: str,
     ) -> InvestigationSummary:
         """Persist one complete intake in a transaction or roll all rows back."""
 
+        owner_id = self._require_owner_id(owner_id)
         created_at = created_at or datetime.now(timezone.utc).isoformat()
         summary = InvestigationSummary(
             id=investigation_id,
@@ -120,9 +173,9 @@ class InvestigationRepository:
         with self._connect() as connection:
             connection.execute("BEGIN")
             connection.execute(
-                "INSERT INTO investigations (id, created_at, status, file_count) "
-                "VALUES (?, ?, ?, ?)",
-                (summary.id, summary.created_at, summary.status, summary.file_count),
+                "INSERT INTO investigations (id, created_at, status, file_count, owner_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (summary.id, summary.created_at, summary.status, summary.file_count, owner_id),
             )
             connection.executemany(
                 """
@@ -159,23 +212,25 @@ class InvestigationRepository:
             )
         return summary
 
-    def list(self) -> list[InvestigationSummary]:
+    def list(self, owner_id: str = "owner") -> list[InvestigationSummary]:
         """Return newest-first summaries without evidence or private artifact data."""
 
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT id, created_at, status, file_count FROM investigations "
-                "ORDER BY created_at DESC, id DESC"
+                "WHERE owner_id = ? ORDER BY created_at DESC, id DESC",
+                (owner_id,),
             ).fetchall()
         return [InvestigationSummary(**dict(row)) for row in rows]
 
-    def get(self, investigation_id: str) -> InvestigationDetail | None:
+    def get(self, investigation_id: str, owner_id: str = "owner") -> InvestigationDetail | None:
         """Return persisted metadata and observed evidence for one opaque identifier."""
 
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT id, created_at, status, file_count FROM investigations WHERE id = ?",
-                (investigation_id,),
+                "SELECT id, created_at, status, file_count FROM investigations "
+                "WHERE id = ? AND owner_id = ?",
+                (investigation_id, owner_id),
             ).fetchone()
             if row is None:
                 return None
@@ -184,12 +239,13 @@ class InvestigationRepository:
                 "WHERE investigation_id = ? ORDER BY original_name ASC, id ASC",
                 (investigation_id,),
             ).fetchall()
+            evidence_order = "id ASC" if self._is_postgres else "rowid ASC"
             evidence_rows = connection.execute(
                 """
                 SELECT id, type, source_artifact_id, file_reference, start_line, end_line,
                        content, extraction_method, occurrence_count
-                FROM evidence_items WHERE investigation_id = ? ORDER BY rowid ASC
-                """,
+                FROM evidence_items WHERE investigation_id = ? ORDER BY """
+                + evidence_order,
                 (investigation_id,),
             ).fetchall()
             hypothesis_rows = connection.execute(
@@ -283,21 +339,36 @@ class InvestigationRepository:
         )
 
     def replace_hypotheses(
-        self, investigation_id: str, hypotheses: list[tuple[str, str, list[str], str]]
+        self,
+        investigation_id: str,
+        hypotheses: list[tuple[str, str, list[str], str]],
+        *,
+        owner_id: str,
     ) -> list[Hypothesis]:
         """Atomically replace only unverified provider hypotheses for one investigation."""
 
+        owner_id = self._require_owner_id(owner_id)
         with self._connect() as connection:
             connection.execute("BEGIN")
             if (
                 connection.execute(
-                    "SELECT 1 FROM investigations WHERE id = ?", (investigation_id,)
+                    "SELECT 1 FROM investigations WHERE id = ? AND owner_id = ?",
+                    (investigation_id, owner_id),
                 ).fetchone()
                 is None
             ):
                 raise KeyError(investigation_id)
             connection.execute(
-                "DELETE FROM hypotheses WHERE investigation_id = ?", (investigation_id,)
+                """
+                DELETE FROM hypotheses
+                WHERE investigation_id = ?
+                  AND EXISTS (
+                      SELECT 1 FROM investigations
+                      WHERE investigations.id = hypotheses.investigation_id
+                        AND investigations.owner_id = ?
+                  )
+                """,
+                (investigation_id, owner_id),
             )
             connection.executemany(
                 """
@@ -311,7 +382,7 @@ class InvestigationRepository:
                     for claim, rationale, evidence_ids, confidence in hypotheses
                 ],
             )
-        detail = self.get(investigation_id)
+        detail = self.get(investigation_id, owner_id)
         if detail is None:
             raise KeyError(investigation_id)
         return detail.hypotheses
@@ -326,9 +397,12 @@ class InvestigationRepository:
         end_line: int,
         rationale: str,
         unified_diff: str,
+        *,
+        owner_id: str,
     ) -> PatchProposal:
         """Persist an already validated, unverified proposal without touching its artifact."""
 
+        owner_id = self._require_owner_id(owner_id)
         created_at = datetime.now(timezone.utc).isoformat()
         with self._connect() as connection:
             connection.execute("BEGIN")
@@ -340,6 +414,9 @@ class InvestigationRepository:
                 )
                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?
                 WHERE EXISTS (
+                    SELECT 1 FROM investigations
+                    WHERE id = ? AND owner_id = ?
+                ) AND EXISTS (
                     SELECT 1 FROM hypotheses WHERE id = ? AND investigation_id = ?
                 ) AND EXISTS (
                     SELECT 1 FROM artifacts WHERE id = ? AND investigation_id = ?
@@ -355,6 +432,8 @@ class InvestigationRepository:
                     rationale,
                     unified_diff,
                     created_at,
+                    investigation_id,
+                    owner_id,
                     hypothesis_id,
                     investigation_id,
                     artifact_id,
@@ -363,8 +442,8 @@ class InvestigationRepository:
             )
             if cursor.rowcount != 1:
                 raise KeyError(investigation_id)
-            proposal_id = cursor.lastrowid
-        detail = self.get(investigation_id)
+            proposal_id = self._last_insert_id(connection, cursor, "patch_proposals")
+        detail = self.get(investigation_id, owner_id)
         if detail is None or proposal_id is None:
             raise KeyError(investigation_id)
         return next(item for item in detail.proposals if item.id == proposal_id)
@@ -379,9 +458,12 @@ class InvestigationRepository:
         expected_behavior: str,
         framework: str,
         test_code: str,
+        *,
+        owner_id: str,
     ) -> RegressionTestProposal:
         """Persist a review-only test proposal linked to one existing patch proposal."""
 
+        owner_id = self._require_owner_id(owner_id)
         created_at = datetime.now(timezone.utc).isoformat()
         with self._connect() as connection:
             connection.execute("BEGIN")
@@ -393,6 +475,9 @@ class InvestigationRepository:
                 )
                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?
                 WHERE EXISTS (
+                    SELECT 1 FROM investigations
+                    WHERE id = ? AND owner_id = ?
+                ) AND EXISTS (
                     SELECT 1 FROM patch_proposals
                     WHERE id = ? AND investigation_id = ? AND hypothesis_id = ?
                 )
@@ -407,6 +492,8 @@ class InvestigationRepository:
                     framework,
                     test_code,
                     created_at,
+                    investigation_id,
+                    owner_id,
                     patch_proposal_id,
                     investigation_id,
                     hypothesis_id,
@@ -414,8 +501,8 @@ class InvestigationRepository:
             )
             if cursor.rowcount != 1:
                 raise KeyError(investigation_id)
-            test_id = cursor.lastrowid
-        detail = self.get(investigation_id)
+            test_id = self._last_insert_id(connection, cursor, "regression_test_proposals")
+        detail = self.get(investigation_id, owner_id)
         if detail is None or test_id is None:
             raise KeyError(investigation_id)
         return next(item for item in detail.test_proposals if item.id == test_id)
@@ -436,9 +523,12 @@ class InvestigationRepository:
         test_snapshot: str | None = None,
         patch_sha256: str | None = None,
         test_sha256: str | None = None,
+        *,
+        owner_id: str,
     ) -> VerificationRun:
         """Persist only bounded, secret-free runner metadata."""
 
+        owner_id = self._require_owner_id(owner_id)
         if (
             patch_snapshot is None
             or test_snapshot is None
@@ -464,6 +554,9 @@ class InvestigationRepository:
                 )
                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 WHERE EXISTS (
+                    SELECT 1 FROM investigations
+                    WHERE id = ? AND owner_id = ?
+                ) AND EXISTS (
                     SELECT 1 FROM regression_test_proposals
                     WHERE id = ? AND investigation_id = ? AND patch_proposal_id = ?
                 )
@@ -483,6 +576,8 @@ class InvestigationRepository:
                     test_snapshot,
                     patch_sha256,
                     test_sha256,
+                    investigation_id,
+                    owner_id,
                     test_proposal_id,
                     investigation_id,
                     patch_proposal_id,
@@ -490,8 +585,14 @@ class InvestigationRepository:
             )
             if cursor.rowcount != 1:
                 raise KeyError(investigation_id)
-            run_id = cursor.lastrowid
-        detail = self.get(investigation_id)
+            run_id = self._last_insert_id(connection, cursor, "verification_runs")
+        detail = self.get(investigation_id, owner_id)
         if detail is None or run_id is None:
             raise KeyError(investigation_id)
         return next(item for item in detail.verification_runs if item.id == run_id)
+
+
+def create_repository(settings) -> InvestigationRepository:
+    """Select PostgreSQL only when explicitly configured; SQLite remains local default."""
+
+    return InvestigationRepository(settings.database_url or settings.database_path)

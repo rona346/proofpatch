@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import type { ChangeEvent, DragEvent, FormEvent } from "react";
+import { apiUpload } from "../lib/auth";
 
 const MAX_FILES = 20;
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -21,7 +22,6 @@ type Evidence = {
   occurrence_count: number;
 };
 type IntakeResult = { intake_id: string; status: "received"; files: AcceptedFile[]; evidence: Evidence[] };
-type ErrorResponse = { message?: string };
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -79,10 +79,7 @@ export function InvestigationIntakePage() {
     files.forEach((file) => formData.append("source_files", file));
     setIsSubmitting(true);
     try {
-      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000"}/api/investigations`, { method: "POST", body: formData });
-      const body = (await response.json()) as IntakeResult & ErrorResponse;
-      if (!response.ok) throw new Error(body.message ?? "The intake request could not be accepted.");
-      setResult(body);
+      setResult(await apiUpload<IntakeResult>("/api/investigations", formData));
     } catch (submissionError) {
       setError(submissionError instanceof Error ? submissionError.message : "The intake request could not be accepted.");
     } finally { setIsSubmitting(false); }

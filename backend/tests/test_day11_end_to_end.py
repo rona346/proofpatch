@@ -3,10 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 from shutil import rmtree
 
-from app.main import create_app
 from app.proposals.service import ValidatedProposal
 from app.proposals.test_service import ValidatedTestProposal
 from fastapi.testclient import TestClient
+
+from conftest import create_test_app
 
 
 def test_full_investigation_journey_persists_runner_unavailable(tmp_path, monkeypatch) -> None:
@@ -74,7 +75,7 @@ def test_full_investigation_journey_persists_runner_unavailable(tmp_path, monkey
     )
 
     try:
-        with TestClient(create_app()) as client:
+        with TestClient(create_test_app()) as client:
             intake = client.post(
                 "/api/investigations",
                 data={"error_log": log},

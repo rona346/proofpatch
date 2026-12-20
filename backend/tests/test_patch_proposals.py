@@ -9,7 +9,6 @@ from app.artifacts.intake import StoredArtifact
 from app.db.sqlite import initialize_database
 from app.evidence.extractor import EvidenceRecord
 from app.investigations.repository import Hypothesis, InvestigationRepository
-from app.main import create_app
 from app.proposals.service import (
     PatchProposalService,
     ProposalValidationError,
@@ -17,6 +16,8 @@ from app.proposals.service import (
     build_patch_prompt,
 )
 from fastapi.testclient import TestClient
+
+from conftest import create_test_app
 
 
 def source_artifact() -> StoredArtifact:
@@ -299,10 +300,13 @@ def test_proposal_endpoint_persists_unverified_proposal_and_rejects_unrelated_ar
     monkeypatch.setenv("PROOFPATCH_ARTIFACTS_PATH", str(artifacts_path))
     initialize_database(database_path)
     repository = InvestigationRepository(database_path)
-    repository.create("investigation-1", [source_artifact()], [source_evidence()])
+    repository.create(
+        "investigation-1", [source_artifact()], [source_evidence()], owner_id="owner"
+    )
     stored_hypothesis = repository.replace_hypotheses(
         "investigation-1",
         [("The operator may be wrong.", "The return line subtracts.", ["ev-source"], "high")],
+        owner_id="owner",
     )[0]
     monkeypatch.setattr(
         "app.api.routes.investigations.PrivateArtifactStore.read_text",
@@ -326,7 +330,7 @@ def test_proposal_endpoint_persists_unverified_proposal_and_rejects_unrelated_ar
     monkeypatch.setattr(
         "app.api.routes.investigations.create_patch_proposal_service", lambda _: FakeService()
     )
-    with TestClient(create_app()) as client:
+    with TestClient(create_test_app()) as client:
         created = client.post(
             f"/api/investigations/investigation-1/hypotheses/{stored_hypothesis.id}/proposals",
             json={"artifact_id": "artifact-1"},

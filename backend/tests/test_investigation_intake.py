@@ -6,8 +6,9 @@ from shutil import rmtree
 
 import pytest
 from app.artifacts.intake import MAX_FILE_BYTES, MAX_FILES
-from app.main import create_app
 from fastapi.testclient import TestClient
+
+from conftest import create_test_app
 
 
 @pytest.fixture
@@ -22,7 +23,7 @@ def artifact_root() -> Iterator[Path]:
 def client(tmp_path, artifact_root, monkeypatch) -> Iterator[TestClient]:
     monkeypatch.setenv("PROOFPATCH_DATABASE_PATH", str(tmp_path / "proofpatch.sqlite3"))
     monkeypatch.setenv("PROOFPATCH_ARTIFACTS_PATH", str(artifact_root))
-    with TestClient(create_app()) as test_client:
+    with TestClient(create_test_app()) as test_client:
         yield test_client
 
 

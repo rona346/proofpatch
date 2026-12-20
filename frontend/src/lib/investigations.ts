@@ -1,4 +1,4 @@
-const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
+import { apiPost, apiRequest } from "./auth";
 
 export type Evidence = {
   id: string;
@@ -76,40 +76,16 @@ export type InvestigationDetail = InvestigationSummary & {
   verification_runs: VerificationRun[];
 };
 
-type ErrorResponse = { detail?: string; message?: string };
-
-async function request<T>(path: string): Promise<T> {
-  const response = await fetch(`${apiBaseUrl}${path}`);
-  if (!response.ok) {
-    const body = (await response.json().catch(() => ({}))) as ErrorResponse;
-    throw new Error(body.detail ?? body.message ?? "The request could not be completed.");
-  }
-  return (await response.json()) as T;
-}
-
-async function post<T>(path: string, body?: object): Promise<T> {
-  const response = await fetch(`${apiBaseUrl}${path}`, {
-    method: "POST",
-    headers: body ? { "Content-Type": "application/json" } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (!response.ok) {
-    const body = (await response.json().catch(() => ({}))) as ErrorResponse;
-    throw new Error(body.detail ?? body.message ?? "The analysis request could not be completed.");
-  }
-  return (await response.json()) as T;
-}
-
 export function listInvestigations(): Promise<InvestigationSummary[]> {
-  return request<InvestigationSummary[]>("/api/investigations");
+  return apiRequest<InvestigationSummary[]>("/api/investigations");
 }
 
 export function getInvestigation(investigationId: string): Promise<InvestigationDetail> {
-  return request<InvestigationDetail>(`/api/investigations/${encodeURIComponent(investigationId)}`);
+  return apiRequest<InvestigationDetail>(`/api/investigations/${encodeURIComponent(investigationId)}`);
 }
 
 export function analyzeInvestigation(investigationId: string): Promise<Hypothesis[]> {
-  return post<Hypothesis[]>(`/api/investigations/${encodeURIComponent(investigationId)}/analyze`);
+  return apiPost<Hypothesis[]>(`/api/investigations/${encodeURIComponent(investigationId)}/analyze`);
 }
 
 export function generatePatchProposal(
@@ -117,7 +93,7 @@ export function generatePatchProposal(
   hypothesisId: number,
   artifactId: string,
 ): Promise<PatchProposal> {
-  return post<PatchProposal>(
+  return apiPost<PatchProposal>(
     `/api/investigations/${encodeURIComponent(investigationId)}/hypotheses/${hypothesisId}/proposals`,
     { artifact_id: artifactId },
   );
@@ -127,7 +103,7 @@ export function generateRegressionTestProposal(
   investigationId: string,
   proposalId: number,
 ): Promise<RegressionTestProposal> {
-  return post<RegressionTestProposal>(
+  return apiPost<RegressionTestProposal>(
     `/api/investigations/${encodeURIComponent(investigationId)}/proposals/${proposalId}/test`,
   );
 }
@@ -137,7 +113,7 @@ export function verifyProposal(
   proposalId: number,
   testProposalId: number,
 ): Promise<VerificationRun> {
-  return post<VerificationRun>(
+  return apiPost<VerificationRun>(
     `/api/investigations/${encodeURIComponent(investigationId)}/proposals/${proposalId}/verify`,
     { test_proposal_id: testProposalId },
   );

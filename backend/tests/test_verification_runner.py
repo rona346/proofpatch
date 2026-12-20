@@ -102,11 +102,15 @@ def test_verification_metadata_persists_safe_unavailable_result(tmp_path) -> Non
         "ev-1", "source_snippet", "artifact-1", "source.py", 1, 1, "x", "test"
     )
     repository.create(
-        "inv-1", [StoredArtifact("artifact-1", "source.py", 1, "", False, "a" * 64)], [evidence]
+        "inv-1", [StoredArtifact("artifact-1", "source.py", 1, "", False, "a" * 64)], [evidence],
+        owner_id="owner",
     )
-    hypothesis = repository.replace_hypotheses("inv-1", [("claim", "reason", ["ev-1"], "low")])[0]
+    hypothesis = repository.replace_hypotheses(
+        "inv-1", [("claim", "reason", ["ev-1"], "low")], owner_id="owner"
+    )[0]
     patch = repository.add_proposal(
-        "inv-1", hypothesis.id, "artifact-1", ["ev-1"], 1, 1, "reason", "diff"
+        "inv-1", hypothesis.id, "artifact-1", ["ev-1"], 1, 1, "reason", "diff",
+        owner_id="owner",
     )
     test = repository.add_test_proposal(
         "inv-1",
@@ -117,6 +121,7 @@ def test_verification_metadata_persists_safe_unavailable_result(tmp_path) -> Non
         "expected",
         "pytest",
         "def test_x(): pass",
+        owner_id="owner",
     )
     run = repository.add_verification_run(
         "inv-1",
@@ -133,6 +138,7 @@ def test_verification_metadata_persists_safe_unavailable_result(tmp_path) -> Non
         "def test_x(): pass",
         hashlib.sha256(b"diff").hexdigest(),
         hashlib.sha256(b"def test_x(): pass").hexdigest(),
+        owner_id="owner",
     )
     detail = repository.get("inv-1")
     assert run.status == "not_verified"

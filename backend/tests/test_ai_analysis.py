@@ -10,9 +10,10 @@ from app.artifacts.intake import StoredArtifact
 from app.db.sqlite import initialize_database
 from app.evidence.extractor import EvidenceRecord
 from app.investigations.repository import InvestigationRepository
-from app.main import create_app
 from app.settings import get_settings
 from fastapi.testclient import TestClient
+
+from conftest import create_test_app
 
 
 def evidence() -> EvidenceRecord:
@@ -124,13 +125,15 @@ def test_missing_key_and_analysis_endpoint_persist_unverified_hypotheses(
     monkeypatch.delenv("PROOFPATCH_OPENROUTER_API_KEY", raising=False)
     initialize_database(database_path)
     artifact = StoredArtifact("artifact-1", "source.py", 8, "", False, "a" * 64)
-    InvestigationRepository(database_path).create("investigation-1", [artifact], [evidence()])
+    InvestigationRepository(database_path).create(
+        "investigation-1", [artifact], [evidence()], owner_id="owner"
+    )
 
     with pytest.raises(AnalysisValidationError) as missing_key_error:
         create_analysis_service(get_settings())
     assert missing_key_error.value.code == "analysis_unavailable"
 
-    with TestClient(create_app()) as client:
+    with TestClient(create_test_app()) as client:
         unavailable = client.post("/api/investigations/investigation-1/analyze")
     assert unavailable.status_code == 503
     assert unavailable.json()["detail"] == "AI analysis is not configured for this server."
@@ -153,7 +156,7 @@ def test_missing_key_and_analysis_endpoint_persist_unverified_hypotheses(
     monkeypatch.setattr(
         "app.api.routes.investigations.create_analysis_service", lambda _: FakeService()
     )
-    with TestClient(create_app()) as client:
+    with TestClient(create_test_app()) as client:
         analysis = client.post("/api/investigations/investigation-1/analyze")
         detail = client.get("/api/investigations/investigation-1")
         unknown = client.post("/api/investigations/not-real/analyze")

@@ -24,6 +24,7 @@ backend/data/
 *.sqlite3-shm
 *.sqlite3-wal
 *.log
+migration-bundles/
 
 # Editors and operating systems
 .vscode/
