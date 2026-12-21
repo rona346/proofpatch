@@ -62,7 +62,7 @@ The intended trust boundary is documented in `AGENTS.md`, `PRODUCT_SPEC.md`, and
 - `backend/app/api/routes/auth.py` exposes login, session, and logout endpoints.
 - `backend/tests/test_auth.py` covers authentication, rotation, expiry deletion, cookie settings, CORS validation, owner mutation, and rate limiting.
 
-**Status:** Implemented and locally tested. Production/browser persistence is additionally **user-reported** as successful after using a consistent local hostname; no browser session was created during this documentation task.
+**Status:** Local authentication and session restoration were tested during development. Production Vercel login and production session restoration after browser refresh were successfully completed, but those production results are **user-reported** and were not independently re-executed during documentation preparation.
 
 ### 2. Investigation creation and upload validation
 
@@ -151,6 +151,7 @@ The repository does not contain complete Codex telemetry, so this section does n
 | `334b679` — 2026-12-20 — authentication and production infrastructure | Owner authentication, PostgreSQL path, storage integration, migrations, and security hardening. |
 | `681002d` — 2026-12-20 — owner email login and login UI | Email-plus-password contract, configuration, tests, and login polish. |
 | `18f11ca` — 2026-12-21 — password visibility toggle | Accessible show/hide password control and semantic styling. |
+| `8e4799e` — 2026-12-21 — docs: finalize Codex challenge evidence pack | Updated README, Product Spec and finalized Codex Evidence Pack documentation; corrected implementation scope and deployment evidence classifications. |
 
 The commit sequence supports planning, implementation, debugging/hardening, testing, documentation, and deployment preparation as engineering activities. It does not prove who or what authored each line beyond Git authorship metadata.
 
@@ -202,7 +203,7 @@ The timeline below uses only Git commit dates available in the repository:
 - **2026-12-16:** AI investigation workflow (`0880c51`) and Vercel SPA rewrite (`5ca08e2`).
 - **2026-12-18:** Frontend redesign (`4848807`), evidence-linked proposal hardening (`6b83768`), E2B runner/provenance (`5a4ef0f`), and deployment documentation (`6fed414`).
 - **2026-12-20:** Authentication/production infrastructure (`334b679`) and owner email login/UI (`681002d`).
-- **2026-12-21:** Password visibility UX (`18f11ca`).
+- **2026-12-21:** Password visibility UX (`18f11ca`) and finalized evidence documentation (`8e4799e`).
 
 No undocumented Codex session times or model telemetry are inferred from these dates.
 
