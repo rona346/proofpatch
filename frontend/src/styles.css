@@ -129,6 +129,10 @@ button, input, textarea, select { font: inherit; }
 .text-input::placeholder { color: var(--text-muted); }
 .text-input:hover { border-color: var(--border-strong); }
 .text-input:focus { border-color: var(--teal); box-shadow: 0 0 0 3px color-mix(in srgb, var(--teal) 18%, transparent); }
+.password-field { position: relative; }
+.password-visibility-toggle { position: absolute; top: 50%; right: 0.65rem; display: grid; place-items: center; padding: 0.35rem; border: 0; border-radius: 0.5rem; background: transparent; color: var(--text-muted); transform: translateY(-50%); transition: background-color 160ms ease, color 160ms ease; }
+.password-visibility-toggle:hover { background: var(--surface-muted); color: var(--text-primary); }
+.password-visibility-toggle:focus-visible { outline: 3px solid color-mix(in srgb, var(--teal) 35%, transparent); outline-offset: 2px; color: var(--teal); }
 .dropzone { border: 1px dashed var(--border-strong); border-radius: 0.9rem; background: var(--surface-muted); transition: border-color 160ms ease, background-color 160ms ease; }
 .dropzone:hover, .dropzone-active { border-color: var(--teal); background: var(--teal-soft); }
 .dropzone-icon { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; border-radius: 0.85rem; background: var(--surface); color: var(--teal); font-size: 1.25rem; box-shadow: 0 5px 12px color-mix(in srgb, var(--text-primary) 5%, transparent); }
