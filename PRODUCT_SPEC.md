@@ -14,16 +14,16 @@ A developer diagnosing a reproducible Python application or library error, espec
 
 ## MVP goal
 
-Within one browser session, a developer can submit a bounded Python debugging case, inspect evidence and hypotheses, apply a proposed patch to an isolated copy, run a generated Pytest regression test, and receive an unambiguous verification result.
+Within one browser session, a developer can submit a bounded Python debugging case, inspect evidence and hypotheses, review a proposed patch, run a generated Pytest regression test against an isolated copy, and receive an unambiguous verification result.
 
 ## Exact MVP scope
 
 ### Supported inputs
 
 - Error log or traceback pasted as text (required).
-- Up to 20 uploaded UTF-8 text source files, limited to Python, text, JSON, YAML, TOML, INI, and Markdown extensions; 1 MiB per file and 5 MiB per investigation total.
-- Optional existing Pytest test files within the same limits.
-- Python-oriented investigations only. Other files may be cited as context but are not executed.
+- Up to 20 uploaded UTF-8 text source files with these extensions: `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.json`, and `.txt`; 1 MiB per file and 5 MiB per investigation total.
+- No uploaded test suite or project dependencies are installed. ProofPatch generates one bounded regression-test proposal for review.
+- Python-oriented verification only. Other allow-listed text files may provide context but are never executed.
 
 ### Core workflow
 
@@ -36,7 +36,7 @@ Within one browser session, a developer can submit a bounded Python debugging ca
    - **Proposed change**: a minimal patch preview, not applied to the original upload.
    - **Test result**: a runner-produced pass, fail, timeout, or infrastructure-error result.
 5. Let the user select a proposed patch and generated regression test, then run them only in an isolated temporary workspace.
-6. Persist the investigation, evidence, proposed patch/test, and run result in SQLite.
+6. Persist the investigation, evidence, proposed patch/test, and run result in SQLite locally or through the PostgreSQL persistence path in deployment.
 7. Report one of these final statuses:
    - **Verified fix**: the patch applied cleanly and the generated regression test passed.
    - **Not verified**: no test ran, the test failed, timed out, or the patch did not apply.
